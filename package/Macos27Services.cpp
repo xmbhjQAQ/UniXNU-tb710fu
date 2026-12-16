@@ -260,6 +260,12 @@ extern "C" void native_tb710fu_services_start(void)
 
     installBoardHaltRestart();
 
+    /* SM8650 4-domain CPU EPSS + L3 DVFS: lift A720-high / X4 out of the 480/499 MHz
+     * boot floor as early as possible (idempotent if already started in tb710fu_cdc_start). */
+    if (tb710fu_cpufreq_start) {
+        tb710fu_cpufreq_start();
+    }
+
     /* Load IOCryptoAcceleratorFamily first so IOAESAccelerator metaclass is live. */
     OSReturn aesLoad = OSKextLoadKextWithIdentifier("com.apple.iokit.IOCryptoAcceleratorFamily");
     const OSSymbol *aesName = OSSymbol::withCString("IOAESAccelerator");
@@ -345,12 +351,6 @@ extern "C" void native_tb710fu_services_start(void)
         } else {
             printf("TB710FU Services: SoftwareAES alloc failed\n");
         }
-    }
-
-    /* SM8650 4-domain CPU EPSS + L3 DVFS: lifts A720-high (cpu1/cpu2) out of the
-     * 499 MHz boot floor and scales dynamically with load and GPU frame activity. */
-    if (tb710fu_cpufreq_start) {
-        tb710fu_cpufreq_start();
     }
 
     /* Ethernet (en0): macOS IOTimeSyncFamily derives the TimeSync clock ID from an

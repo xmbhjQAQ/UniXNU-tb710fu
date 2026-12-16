@@ -891,6 +891,27 @@ int tb710fu_nvt_set_pen_support(struct tb710fu_nvt_chip *chip, int enable)
     return TB710FU_NVT_ERR_TIMEOUT;
 }
 
+int tb710fu_nvt_set_charger_mode(struct tb710fu_nvt_chip *chip, int plugged)
+{
+    const uint8_t cmd = plugged ? TB710FU_NVT_HOST_CMD_PWR_PLUG_IN
+                                : TB710FU_NVT_HOST_CMD_PWR_PLUG_OUT;
+    uint8_t ack = 0xFFu;
+    int retry;
+    int rc;
+
+    if (!chip || !chip->bus) return TB710FU_NVT_ERR_PARAM;
+    rc = tb710fu_nvt_write_byte(chip, chip->event_buf + TB710FU_NVT_EVENT_HOST_CMD, cmd);
+    if (rc != TB710FU_NVT_OK) return rc;
+
+    for (retry = 0; retry < 5; ++retry) {
+        if (chip->bus->delay_ms) chip->bus->delay_ms(chip->bus->ctx, 20u);
+        rc = tb710fu_nvt_read(chip, chip->event_buf + TB710FU_NVT_EVENT_HOST_CMD, &ack, 1u);
+        if (rc != TB710FU_NVT_OK) return rc;
+        if (ack == 0x00u) return TB710FU_NVT_OK;
+    }
+    return TB710FU_NVT_ERR_TIMEOUT;
+}
+
 int tb710fu_nvt_decode_pen(const uint8_t *report, size_t bytes, struct tb710fu_nvt_pen *out)
 {
     const uint8_t *p;

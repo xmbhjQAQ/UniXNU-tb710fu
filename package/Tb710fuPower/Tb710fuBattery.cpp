@@ -512,6 +512,12 @@ extern "C" void tb710fu_battery_report(void)
     }
 }
 
+extern "C" int tb710fu_battery_is_external_connected(void)
+{
+    if (native_battery_stats[0] < 4) return -1;
+    return (native_battery_stats[5] & 6) != 0 ? 1 : 0;
+}
+
 extern "C" void tb710fu_battery_start(void)
 {
     uint32_t enabled = 0;

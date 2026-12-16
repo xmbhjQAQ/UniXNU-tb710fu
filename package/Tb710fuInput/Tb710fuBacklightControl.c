@@ -137,3 +137,19 @@ static int pogo_attached_sysctl SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_pogo_attached,
     CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     NULL, 0, pogo_attached_sysctl, "I", "TB710FU Pogo keyboard plug sensor GPIO81 (1=attached 0=detached -1=unmapped)");
+
+static int touch_charger_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    int val = tb710fu_touch_charger_get();
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    tb710fu_touch_charger_set(val);
+    return 0;
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_touch_charger,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, touch_charger_sysctl, "I", "TB710FU NT36532 charger noise-immunity mode (-1=auto, 0=off, 1=on)");

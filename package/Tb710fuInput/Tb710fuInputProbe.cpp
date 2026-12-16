@@ -76,6 +76,7 @@ extern "C" {
 int tb710fu_fw_open_addon_path(const char *path, void **handle, uint64_t *size) __attribute__((weak_import));
 int tb710fu_fw_read(void *handle, uint64_t offset, void *to, size_t length) __attribute__((weak_import));
 void tb710fu_fw_close(void *handle) __attribute__((weak_import));
+int tb710fu_battery_is_external_connected(void) __attribute__((weak_import));
 }
 
 #if defined(__arm64e__)
@@ -228,6 +229,10 @@ volatile int32_t gPenEnabled = 1;
 volatile uint32_t gPenDirty = 0u;
 volatile int32_t gPenLastCmdRc = -1;
 volatile uint32_t gPenFrames = 0u;
+volatile int32_t gTouchChargerMode = -1;     /* -1=auto, 0=off, 1=on */
+volatile int32_t gTouchChargerApplied = -1;  /* -1=uninitialized, 0=off, 1=on */
+volatile int32_t gTouchChargerLastRc = -1;
+volatile uint32_t gTouchChargerDirty = 0u;
 volatile int32_t gPogoEnabled = 1;
 struct tb710fu_pogo_state gPogoState;
 
@@ -1338,6 +1343,25 @@ extern "C" uint64_t tb710fu_touch_last_mach(void)
     return __atomic_load_n(&gTouchLastMach, __ATOMIC_RELAXED);
 }
 
+void touch_sync_charger_mode(bool force)
+{
+    const int32_t mode = __atomic_load_n(&gTouchChargerMode, __ATOMIC_ACQUIRE);
+    int desired = -1;
+    if (mode == 0 || mode == 1) {
+        desired = mode;
+    } else if (tb710fu_battery_is_external_connected) {
+        desired = tb710fu_battery_is_external_connected();
+    }
+    if (desired < 0) return;
+    const int32_t applied = __atomic_load_n(&gTouchChargerApplied, __ATOMIC_ACQUIRE);
+    if (!force && desired == applied) return;
+    const int rc = tb710fu_nvt_set_charger_mode(&gChip, desired);
+    __atomic_store_n(&gTouchChargerLastRc, rc, __ATOMIC_RELEASE);
+    __atomic_store_n(&gTouchChargerApplied, desired, __ATOMIC_RELEASE);
+    TB710FU_LOG("touch: charger noise mode %s (mode=%d) rc=%d\n",
+                desired ? "on(0x53)" : "off(0x51)", (int)mode, rc);
+}
+
 void touch_loop(void)
 {
     unsigned frames = 0u;
@@ -1351,6 +1375,7 @@ void touch_loop(void)
     uint8_t reportBuf[TB710FU_NVT_POINT_REPORT_BYTES];
     uint64_t warmPollTicks = 0, lastContact = 0;
     uint64_t recoveryCooldownTicks = 0, lastRecoveryMach = 0;
+    uint64_t chargerCheckTicks = 0, lastChargerCheck = 0;
     unsigned watchdogStreak = 0u;
     bool dtwDown = false;
     uint64_t dtwDownNs = 0u;
@@ -1360,6 +1385,7 @@ void touch_loop(void)
     uint16_t dtwFirstX = 0u, dtwFirstY = 0u;
     nanoseconds_to_absolutetime(250000000ull, &warmPollTicks);
     nanoseconds_to_absolutetime(2000000000ull, &recoveryCooldownTicks);
+    nanoseconds_to_absolutetime(500000000ull, &chargerCheckTicks);
 
     while (!gStop) {
         if (tb710fu_backlight_is_off()) {
@@ -1522,6 +1548,7 @@ void touch_loop(void)
                         const int penEn = __atomic_load_n(&gPenEnabled, __ATOMIC_ACQUIRE) ? 1 : 0;
                         const int penRc = tb710fu_nvt_set_pen_support(&gChip, penEn);
                         __atomic_store_n(&gPenLastCmdRc, penRc, __ATOMIC_RELEASE);
+                        touch_sync_charger_mode(true);
                     }
                     TB710FU_LOG("touch: watchdog fw reload rc=%d ok=%d fw=0x%02x buf=0x%06x rst=%02x %02x\n",
                                 dlRc, ok ? 1 : 0, ok ? fwInfo.fw_ver : 0u, gChip.event_buf,
@@ -1543,6 +1570,15 @@ void touch_loop(void)
             if (!penEn && gPenActive) {
                 pen_submit(0, 0, 0, 0, 0u, 0u, 0u, 0, 0);
                 gPenActive = false;
+            }
+        }
+        {
+            const bool chgDirty = __atomic_exchange_n(&gTouchChargerDirty, 0u, __ATOMIC_ACQ_REL) != 0u;
+            const uint64_t chgNow = mach_absolute_time();
+            if (chgDirty || lastChargerCheck == 0u || chgNow < lastChargerCheck ||
+                (chgNow - lastChargerCheck) >= chargerCheckTicks) {
+                lastChargerCheck = chgNow;
+                touch_sync_charger_mode(chgDirty);
             }
         }
 
@@ -1741,6 +1777,7 @@ void touch_start(void)
             const int penRc = tb710fu_nvt_set_pen_support(&gChip, penEn);
             __atomic_store_n(&gPenLastCmdRc, penRc, __ATOMIC_RELEASE);
             TB710FU_LOG("touch: pen support %s rc=%d\n", penEn ? "on" : "off", penRc);
+            touch_sync_charger_mode(true);
         } else {
             uint8_t p1[8] = {}, p2[8] = {};
             const int r1 = tb710fu_nvt_read(&gChip, TB710FU_NVT_EVENT_BUF_E, p1, sizeof(p1));
@@ -2581,6 +2618,18 @@ extern "C" void tb710fu_pen_set(int enabled)
     if (prev != val) __atomic_store_n(&gPenDirty, 1u, __ATOMIC_RELEASE);
 }
 
+extern "C" int tb710fu_touch_charger_get(void)
+{
+    return (int)__atomic_load_n(&gTouchChargerMode, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void tb710fu_touch_charger_set(int mode)
+{
+    const int32_t clamped = (mode < 0) ? -1 : (mode ? 1 : 0);
+    __atomic_store_n(&gTouchChargerMode, clamped, __ATOMIC_RELEASE);
+    __atomic_store_n(&gTouchChargerDirty, 1u, __ATOMIC_RELEASE);
+}
+
 extern "C" int tb710fu_pogo_get(void)
 {
     return __atomic_load_n(&gPogoEnabled, __ATOMIC_ACQUIRE) ? 1 : 0;
@@ -2670,7 +2719,7 @@ extern "C" void tb710fu_input_report(void)
 {
     printf("TB710FU Input: touch_ready=%u mode=%u fw=0x%02x buf=0x%06x frames=%u errors=%u contacts=%u last=%u,%u ptr=%u "
            "keys_ready=%u pwr=%u wakes=%u sleeps=%u vol_up=%u vol_down=%u bl_off=%u touch_hid=%u touch_hid_fail=%u "
-           "cover=%d(%u/%u) torch=%dmA dtw=%d(%u) pen=%d(rc=%d,f=%u) pogo=%d(att=%d,uart=%u,rx=%u/%u)\n",
+           "cover=%d(%u/%u) torch=%dmA dtw=%d(%u) pen=%d(rc=%d,f=%u) chg=%d(app=%d,rc=%d) pogo=%d(att=%d,uart=%u,rx=%u/%u)\n",
            __atomic_load_n(&gTouchReady, __ATOMIC_RELAXED),
            __atomic_load_n(&gTouchSpiMode, __ATOMIC_RELAXED),
            __atomic_load_n(&gTouchFwVer, __ATOMIC_RELAXED),
@@ -2699,6 +2748,9 @@ extern "C" void tb710fu_input_report(void)
            (int)__atomic_load_n(&gPenEnabled, __ATOMIC_RELAXED),
            (int)__atomic_load_n(&gPenLastCmdRc, __ATOMIC_RELAXED),
            __atomic_load_n(&gPenFrames, __ATOMIC_RELAXED),
+           (int)__atomic_load_n(&gTouchChargerMode, __ATOMIC_RELAXED),
+           (int)__atomic_load_n(&gTouchChargerApplied, __ATOMIC_RELAXED),
+           (int)__atomic_load_n(&gTouchChargerLastRc, __ATOMIC_RELAXED),
            (int)__atomic_load_n(&gPogoEnabled, __ATOMIC_RELAXED),
            tb710fu_pogo_attached_get(),
            gPogoState.uartReady ? 1u : 0u,

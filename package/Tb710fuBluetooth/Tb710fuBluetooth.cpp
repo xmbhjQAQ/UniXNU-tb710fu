@@ -1143,6 +1143,11 @@ void btWorker(void *, wait_result_t)
             chosen->setProperty("mac-address-bluetooth0", btAddr, 6);
             chosen->release();
         }
+        IORegistryEntry *dtBt = IORegistryEntry::fromPath("/arm-io/bluetooth", gIODTPlane);
+        if (dtBt) {
+            dtBt->setProperty("local-mac-address", btAddr, 6);
+            dtBt->release();
+        }
         if (radio->attach(IOService::getPlatform())) {
             radio->registerService();
             btprintf("published native macOS bluetooth IOService (transport=3, /dev/cu.BLTH)\n");

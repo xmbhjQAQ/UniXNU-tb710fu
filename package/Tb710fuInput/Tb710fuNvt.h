@@ -157,8 +157,10 @@ int tb710fu_nvt_write_byte(struct tb710fu_nvt_chip *chip, uint32_t address, uint
 #define TB710FU_NVT_EVENT_HOST_CMD   0x50u
 #define TB710FU_NVT_EVENT_RESET_COMP 0x60u
 #define TB710FU_NVT_EVENT_FWINFO     0x78u
-#define TB710FU_NVT_HOST_CMD_PEN     0x7Bu
-#define TB710FU_NVT_HOST_CMD_FW_CRC  0xAEu
+#define TB710FU_NVT_HOST_CMD_PWR_PLUG_OUT 0x51u
+#define TB710FU_NVT_HOST_CMD_PWR_PLUG_IN  0x53u
+#define TB710FU_NVT_HOST_CMD_PEN          0x7Bu
+#define TB710FU_NVT_HOST_CMD_FW_CRC       0xAEu
 #define TB710FU_NVT_PEN_OFFSET       65u
 #define TB710FU_NVT_PEN_LEN          14u
 #define TB710FU_NVT_PEN_MAX_X        32000u
@@ -257,6 +259,7 @@ struct tb710fu_nvt_pen {
 };
 
 int tb710fu_nvt_set_pen_support(struct tb710fu_nvt_chip *chip, int enable);
+int tb710fu_nvt_set_charger_mode(struct tb710fu_nvt_chip *chip, int plugged);
 int tb710fu_nvt_decode_pen(const uint8_t *report, size_t bytes, struct tb710fu_nvt_pen *out);
 
 #endif /* TB710FU_NVT_H */

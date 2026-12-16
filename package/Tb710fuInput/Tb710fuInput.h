@@ -69,6 +69,10 @@ void tb710fu_double_tap_wake_set(int enabled);
 int tb710fu_pen_get(void);
 void tb710fu_pen_set(int enabled);
 
+/* NT36532 charger noise-immunity mode (-1=auto via battery, 0=off, 1=force on). */
+int tb710fu_touch_charger_get(void);
+void tb710fu_touch_charger_set(int mode);
+
 /* Original 3-pin Pogo keyboard/touchpad enable (0/1) and plug state. */
 int tb710fu_pogo_get(void);
 void tb710fu_pogo_set(int enabled);

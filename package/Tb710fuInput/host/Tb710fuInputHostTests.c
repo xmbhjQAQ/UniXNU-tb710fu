@@ -1210,6 +1210,68 @@ static void test_backlight_panel(void)
     CHECK_EQ(model.level[1], 2040u);
 }
 
+struct nvt_charger_ctx {
+    struct nvt_model *model;
+    uint32_t cmd_addr;
+    uint8_t last_cmd;
+    int auto_ack;
+    unsigned delays;
+};
+
+static int nvt_charger_xfer(void *ctx, const uint8_t *tx, uint8_t *rx, size_t len)
+{
+    struct nvt_charger_ctx *c = (struct nvt_charger_ctx *)ctx;
+    return nvt_model_xfer(c->model, tx, rx, len);
+}
+
+static void nvt_charger_delay(void *ctx, unsigned ms)
+{
+    struct nvt_charger_ctx *c = (struct nvt_charger_ctx *)ctx;
+    (void)ms;
+    c->delays++;
+    if (c->model->memory[c->cmd_addr] != 0x00u) {
+        c->last_cmd = c->model->memory[c->cmd_addr];
+        if (c->auto_ack) c->model->memory[c->cmd_addr] = 0x00u;
+    }
+}
+
+static void test_nvt_charger(void)
+{
+    static struct nvt_model model;
+    struct nvt_charger_ctx c;
+    struct tb710fu_nvt_bus bus;
+    struct tb710fu_nvt_chip chip;
+    uint8_t scratch[64];
+    uint8_t rx[64];
+
+    memset(&model, 0, sizeof(model));
+    memset(&c, 0, sizeof(c));
+    c.model = &model;
+    c.cmd_addr = TB710FU_NVT_EVENT_BUF + TB710FU_NVT_EVENT_HOST_CMD;
+    c.auto_ack = 1;
+    bus.xfer = nvt_charger_xfer;
+    bus.delay_ms = nvt_charger_delay;
+    bus.ctx = &c;
+
+    CHECK_EQ(tb710fu_nvt_chip_init(&chip, &bus, scratch, sizeof(scratch), rx, sizeof(rx)),
+             TB710FU_NVT_OK);
+    CHECK_EQ(tb710fu_nvt_set_charger_mode(NULL, 1), TB710FU_NVT_ERR_PARAM);
+
+    CHECK_EQ(tb710fu_nvt_set_charger_mode(&chip, 1), TB710FU_NVT_OK);
+    CHECK_EQ(c.last_cmd, TB710FU_NVT_HOST_CMD_PWR_PLUG_IN);
+    CHECK_EQ(model.memory[c.cmd_addr], 0x00u);
+
+    CHECK_EQ(tb710fu_nvt_set_charger_mode(&chip, 0), TB710FU_NVT_OK);
+    CHECK_EQ(c.last_cmd, TB710FU_NVT_HOST_CMD_PWR_PLUG_OUT);
+    CHECK_EQ(model.memory[c.cmd_addr], 0x00u);
+
+    c.auto_ack = 0;
+    c.delays = 0u;
+    CHECK_EQ(tb710fu_nvt_set_charger_mode(&chip, 1), TB710FU_NVT_ERR_TIMEOUT);
+    CHECK_EQ(c.last_cmd, TB710FU_NVT_HOST_CMD_PWR_PLUG_IN);
+    CHECK_EQ(c.delays, 5u);
+}
+
 /* =================================== main ================================== */
 
 int main(void)
@@ -1217,6 +1279,7 @@ int main(void)
     test_backlight_panel();
     test_geni();
     test_nvt();
+    test_nvt_charger();
     test_tracker();
     test_hid();
     test_input_bootargs();

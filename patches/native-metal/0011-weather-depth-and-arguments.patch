@@ -1,16 +1,16 @@
 --- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
 +++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
-@@ -230,6 +230,7 @@ enum class AirArgKind : uint8_t {
-     RenderTargetInput,
+@@ -239,6 +239,7 @@ enum class AirArgKind : uint8_t {
      ArgumentBuffer,
      VisibleFunctionTable,
+     Imageblock,
 +    AmplificationId,
  };
  
  enum class AirInterpMode : uint8_t {
 --- a/cpp/air-to-nir/src/air_metadata.cpp
 +++ b/cpp/air-to-nir/src/air_metadata.cpp
-@@ -238,6 +238,8 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
+@@ -253,6 +253,8 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
              arg.kind = AirArgKind::GridSize;
          } else if (key == "air.render_target_array_index") {
              arg.kind = AirArgKind::LayerId;
@@ -21,7 +21,7 @@
          } else if (key == "air.primitive_id") {
 --- a/cpp/air-to-nir/src/air_to_nir.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir.cpp
-@@ -1709,6 +1709,9 @@ private:
+@@ -3429,6 +3429,9 @@ private:
              case AirArgKind::BaseInstance:
                  av.ssa = cast_sysval_to_type(nir_load_base_instance(&b_), tid);
                  break;
@@ -33,16 +33,7 @@
                  break;
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -13584,7 +13584,7 @@
-             sliceRange.location != 0 || sliceRange.length != parentSlices) {
-             return nil;
-         }
--    } else if (_layout == NM_LAYOUT_TILED_6_3) {
-+    } else if (_layout == NM_LAYOUT_TILED_6_3 && !_hasMipLayout) {
-         // TILE6_3 allows full-surface format/swizzle reinterpret OR single-slice view (level 0, 4 KiB layer stride).
-         const BOOL fullSurface =
-             (levelRange.location == 0 && levelRange.length == parentMips &&
-@@ -13645,9 +13645,20 @@
+@@ -15109,9 +15109,20 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
          } else {
              viewBytes = (uint64_t)sliceRange.length * (uint64_t)_mipLayout.layer_size_bytes - targetLvlOff;
          }
@@ -64,8 +55,8 @@
          hwMips = (uint32_t)levelRange.length;
          minLod = 0.0f;
      } else if (levelRange.location != 0 || sliceRange.location != 0) {
-@@ -14247,6 +14258,38 @@
-     return sEnabled;
+@@ -15982,6 +15993,38 @@ static inline uint32_t nm_v2_lease_only_use_res_flag(void) {
+     return sFlag;
  }
  
 +// Keep heap sizing, allocation and level views on exactly the same TILE6_3 layout.
@@ -100,36 +91,48 @@
 +    return true;
 +}
 +
- // Shared heap color texture layout decision used identically by both
- // heapTextureSizeAndAlignWithDescriptor: and _newHeapTextureWithDescriptor:
- // so explicit placement offsets and allocated sizes always match bit-for-bit.
-@@ -14362,12 +14405,9 @@
-         align = 4096ULL;
-         hasMip = YES;
+ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *desc,
+                                                         uint16_t fmt,
+                                                         NSUInteger sampleCount,
+@@ -16241,9 +16284,10 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
+             return nil;
+         }
      } else if (isDepthStencil) {
 -        if (mips > 1 || is3D) return nil;
-         NmA740Tiled63Layout tiled{};
--        if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
--                                           (uint32_t)sampleCount, (uint32_t)slices, &tiled) != NM_EMIT_OK) {
--            return nil;
--        }
-+        if (is3D || !nm_v2_depth_chain(desc, fmt, sampleCount, slices, mips, tiled, mipLayout)) return nil;
-+        hasMip = mips > 1;
-         layout = NM_LAYOUT_TILED_6_3;
-         pitch = tiled.pixel_pitch;
-         layerSizeBytes = tiled.layer_size;
-@@ -17437,6 +17477,10 @@
-     outKind = kNMV2ArgBufConstant;
+-        const uint16_t heapDepthLayout =
+-            nm_v2_heap_depth_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices, chipId);
++        if (is3D) return nil;
++        const uint16_t heapDepthLayout = (mips == 1)
++            ? nm_v2_heap_depth_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices, chipId)
++            : NM_LAYOUT_TILED_6_3;
+         if (heapDepthLayout == NM_LAYOUT_UBWC_4) {
+             if (slices > 1) {
+                 if (nm_a740_compute_ubwc4_mip_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+@@ -16271,10 +16315,10 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
+             }
+         } else {
+             NmA740Tiled63Layout tiled{};
+-            if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+-                                               (uint32_t)sampleCount, (uint32_t)slices, &tiled) != NM_EMIT_OK) {
++            if (!nm_v2_depth_chain(desc, fmt, sampleCount, slices, mips, tiled, mipLayout)) {
+                 return nil;
+             }
++            hasMip = mips > 1;
+             layout = NM_LAYOUT_TILED_6_3;
+             pitch = tiled.pixel_pitch;
+             layerSizeBytes = tiled.layer_size;
+@@ -19748,6 +19792,10 @@ static bool nm_v2_argdesc_type_size_align(MTLDataType dt,
      return true;
  }
-+
+ 
 +@protocol NMV2LayoutInitializer
 +- (instancetype)initWithLayout:(id)layout device:(id<MTLDevice>)device;
 +@end
- 
++
  @implementation NMV2ArgumentEncoder
  + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLArgumentEncoder"; }
-@@ -31713,16 +31757,10 @@
+ 
+@@ -37130,21 +37178,15 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
      }
  
      if (isDepthStencil) {
@@ -149,7 +152,13 @@
              return nil;
          }
          NmV2ResourceInfo info{};
-@@ -31796,6 +31834,8 @@
+         uint64_t poolEpoch = 0ULL;
+-        const BOOL poolEligible = (layers == 1 && !skipPrivPool &&
++        const BOOL poolEligible = (layers == 1 && mips == 1 && !skipPrivPool &&
+             tiled.total_bo_bytes >= kNMV2OwnedPoolTexMinBytes && tiled.total_bo_bytes <= nm_v2_owned_tex_pool_max_single_bytes());
+         BOOL gotBo = poolEligible && [st _popOwnedBoForKind:NM_RES_TEXTURE_2D
+                                                  allocBytes:tiled.total_bo_bytes
+@@ -37213,6 +37255,8 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
          tex->_res = info;
          tex->_desc = [desc copy];
          tex->_bytesPerRow = tiled.pixel_pitch;
@@ -158,11 +167,23 @@
          tex->_bytesPerImage = (NSUInteger)tiled.layer_size;
          tex->_layerSizeBytes = tiled.layer_size;
          tex->_bufferOffset = 0;
-@@ -32858,13 +32898,11 @@
-     const NSUInteger slices = is3D ? (desc.depth ? desc.depth : 1) : nm_v2_total_slices_for_desc(desc);
-     const BOOL isDepthStencil = nm_v2_is_depth_stencil_format(fmt);
+@@ -38846,9 +38890,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+         return MTLSizeAndAlign{ 0, 4096u };
+     }
      if (isDepthStencil) {
 -        if (mips > 1 || is3D) return MTLSizeAndAlign{ 0, 4096u };
+-        const uint16_t heapDepthLayout =
+-            nm_v2_heap_depth_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices, chipId);
++        if (is3D) return MTLSizeAndAlign{ 0, 4096u };
++        const uint16_t heapDepthLayout = (mips == 1)
++            ? nm_v2_heap_depth_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices, chipId)
++            : NM_LAYOUT_TILED_6_3;
+         if (heapDepthLayout == NM_LAYOUT_UBWC_4) {
+             NmA740Ubwc4Layout ubwc{};
+             if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+@@ -38857,11 +38902,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+             }
+         }
          NmA740Tiled63Layout tiled{};
 -        if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
 -                                           (uint32_t)sampleCount, (uint32_t)slices, &tiled) == NM_EMIT_OK) {
@@ -170,13 +191,13 @@
 -        }
 -        return MTLSizeAndAlign{ 0, 4096u };
 +        NmV2LinearMipLayout chain{};
-+        if (is3D || !nm_v2_depth_chain(desc, fmt, sampleCount, slices, mips, tiled, chain))
++        if (!nm_v2_depth_chain(desc, fmt, sampleCount, slices, mips, tiled, chain))
 +            return MTLSizeAndAlign{ 0, 4096u };
 +        return MTLSizeAndAlign{ (NSUInteger)tiled.total_bo_bytes, 4096u };
      }
-     const uint16_t heapColorLayout = nm_v2_heap_color_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices);
+     const uint16_t heapColorLayout = nm_v2_heap_color_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices, chipId);
      if (heapColorLayout == NM_LAYOUT_UBWC_4) {
-@@ -36774,6 +36812,15 @@
+@@ -43426,6 +43470,15 @@ static void nm_v2_fill_base_limits(id device);
  - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor {
      return nm_v2_new_visible_function_table((id<MTLDevice>)self, descriptor);
  }

@@ -1,6 +1,28 @@
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -3816,7 +3816,8 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
+         const auto &a = pl.attrs[i];
+         const uint32_t dst_reg = a.dst_regid & 0xFFu;
+         const uint32_t shader_wrmask = (a.dst_regid >> 8u) & 0xFu;
+-        if (a.buffer_index >= pl.binding_count || a.offset > 0xFFFu || (a.dst_regid & ~0xFFFu) != 0u) {
++        const bool force_float = (a.dst_regid & 0x1000u) != 0u;
++        if (a.buffer_index >= pl.binding_count || a.offset > 0xFFFu || (a.dst_regid & ~0x1FFFu) != 0u) {
+             return NM_EMIT_ERR_INVALID_ARGUMENT;
+         }
+         bool is_float = true;
+@@ -3826,6 +3827,9 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
+         if (hw_vfmt == FMT6_NONE) {
+             return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+         }
++        if (force_float) {
++            is_float = true;
++        }
+         const bool instanced = pl.bindings[a.buffer_index].step_function != 0;
+         // Golden A740 Turnip sets VFD_FETCH_INSTR.UNK30 = 1 on 2,378/2,378 (100%) fetches
+         // (Mesa tu_pipeline.cc:1985) and emits all VFD regs via PKT4 (never CRB).
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -35682,6 +35682,7 @@
+@@ -41857,6 +41857,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
      if (vdesc) {
          int32_t slotToBinding[kNMV2MaxComputeBufferSlots];
          for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) slotToBinding[i] = -1;
@@ -8,7 +30,7 @@
  
          for (NSUInteger a = 0; a < 31; ++a) {
              MTLVertexAttributeDescriptor *ad = vdesc.attributes[a];
-@@ -35708,6 +35709,18 @@
+@@ -41883,6 +41884,18 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                  }
              }
  #endif
@@ -27,25 +49,12 @@
              if (attrCount >= kNMV2MaxVertexAttrs) {
                  if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Layer 2 supports at most 16 active vertex attributes");
                  return nil;
---- a/cpp/pm4-a740/src/sysmem_3d.cpp
-+++ b/cpp/pm4-a740/src/sysmem_3d.cpp
-@@ -2998,7 +2998,8 @@
-         const auto &a = pl.attrs[i];
-         const uint32_t dst_reg = a.dst_regid & 0xFFu;
-         const uint32_t shader_wrmask = (a.dst_regid >> 8u) & 0xFu;
--        if (a.buffer_index >= pl.binding_count || a.offset > 0xFFFu || (a.dst_regid & ~0xFFFu) != 0u) {
-+        const bool force_float = (a.dst_regid & 0x1000u) != 0u;
-+        if (a.buffer_index >= pl.binding_count || a.offset > 0xFFFu || (a.dst_regid & ~0x1FFFu) != 0u) {
-             return NM_EMIT_ERR_INVALID_ARGUMENT;
-         }
-         bool is_float = true;
-@@ -3007,6 +3008,9 @@
-         const auto hw_vfmt = map_vertex_format(a.vertex_format, is_float, writemask, vswap);
-         if (hw_vfmt == FMT6_NONE) {
-             return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
-+        }
-+        if (force_float) {
-+            is_float = true;
-         }
-         const bool instanced = pl.bindings[a.buffer_index].step_function != 0;
-         // Golden A740 Turnip sets VFD_FETCH_INSTR.UNK30 = 1 on 2,378/2,378 (100%) fetches
+@@ -42912,7 +42925,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+                                         const uint32_t rId = bvr.inputs[k].regid & 0xFFu;
+                                         if (rId != 0xFCu) {
+                                             const uint32_t cmask = bvr.inputs[k].compmask & 0xFu;
+-                                            bReg = (uint16_t)(rId | (cmask << 8u));
++                                            bReg = (uint16_t)(rId | (cmask << 8u) | (parsedAttrs[ai].dst_regid & 0x1000u));
+                                             binActiveAttrs += 1u;
+                                         }
+                                         break;

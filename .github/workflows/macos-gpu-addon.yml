@@ -43,7 +43,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: breezeczz/UniXNU-caihong
-          ref: cc0a82ec2bb4796e007ac712348a45fdab13546a
+          ref: d6e55af82d1837190fa1b8ce22e22ba328f6c66d
           path: .work/caihong
           sparse-checkout: drivers/PadNativeMetal
           persist-credentials: false

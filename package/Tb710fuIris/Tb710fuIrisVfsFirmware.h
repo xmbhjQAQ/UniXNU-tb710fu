@@ -12,6 +12,8 @@ struct Tb710fuIrisVfsFirmware {
     uint64_t metadata_bytes;
     unsigned loads;
 };
+int tb710fu_iris_prepare_addon_firmware(void);
+int tb710fu_iris_has_addon_firmware(void);
 int tb710fu_iris_read_vfs_firmware(struct Tb710fuIrisVfsFirmware *);
 void tb710fu_iris_release_vfs_firmware(struct Tb710fuIrisVfsFirmware *);
 #ifdef __cplusplus

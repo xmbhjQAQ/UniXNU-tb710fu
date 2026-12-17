@@ -1,6 +1,6 @@
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -37038,6 +37038,398 @@
+@@ -43659,6 +43659,398 @@ static Class nm_v2_metal_device_class(void) {
      return deviceCls;
  }
  
@@ -399,7 +399,7 @@
  @implementation NativeAdrenoMetalDevice
  
  - (instancetype)initWithAcceleratorPort:(io_service_t)port {
-@@ -37071,6 +37460,7 @@
+@@ -43693,6 +44085,7 @@ static Class nm_v2_metal_device_class(void) {
      objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
                               OBJC_ASSOCIATION_RETAIN_NONATOMIC);
      nm_v2_fill_base_limits(deviceObj);

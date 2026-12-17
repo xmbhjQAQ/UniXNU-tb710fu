@@ -27,7 +27,8 @@ import sys
 import tempfile
 
 TARGET = 'arm64e-apple-ios27.0'
-ADRENO740_COMMIT = 'fabdf173f4de125f4e5d09c961539658694e95f6'
+ADRENO740_COMMIT = '5c79c4f4097b2acf7f0cf0d93f774d39a4fa677e'
+ARMSMMU4K_COMMIT = '07cc0d00fde56a0c7623f32204ad83d7123d2ad8'
 FORBIDDEN_SYMBOLS = (
     'metal2vulkan',
     'libvulkan_freedreno',
@@ -183,7 +184,18 @@ def main() -> None:
     target = helper('tb710fu_a750_target', framework / 'scripts/kernel_target.py')
 
     pkg = device / 'package/Tb710fuA750'
-    smmu = framework / 'kits/ArmSmmu4K'
+    smmu_override = device / '.work/ArmSmmu4K'
+    if smmu_override.is_dir():
+        actual_smmu = revision(smmu_override)
+        if actual_smmu != ARMSMMU4K_COMMIT:
+            raise SystemExit(
+                f'ArmSmmu4K override revision {actual_smmu[:12]} != pinned {ARMSMMU4K_COMMIT[:12]}'
+            )
+        smmu = smmu_override
+        submodules['kits/ArmSmmu4K'] = actual_smmu
+        print(f'Using pinned UniXNU/ArmSmmu4K PR #5 override ({actual_smmu[:12]})', flush=True)
+    else:
+        smmu = framework / 'kits/ArmSmmu4K'
     fw_kit = framework / 'kits/AdrenoFirmware'
     pm4 = framework / 'kits/AdrenoPM4'
     adreno_override = device / '.work/Adreno740'
@@ -198,7 +210,7 @@ def main() -> None:
         # relative to its realpath, so expose AdrenoMetal alongside .work/Adreno740.
         ensure_symlink(adreno_override.parent / 'AdrenoMetal', framework / 'drivers/AdrenoMetal', replace=True)
         submodules['drivers/Adreno740'] = actual_adreno
-        print(f'Using pinned UniXNU/Adreno740 R16 override ({actual_adreno[:12]})', flush=True)
+        print(f'Using pinned UniXNU/Adreno740 PR #38 override ({actual_adreno[:12]})', flush=True)
     else:
         adreno = framework / 'drivers/Adreno740'
     out = tree / 'build/tb710fu-a750'
@@ -325,7 +337,7 @@ def main() -> None:
     # still holds its mapping references. Apply that ordering to the R16
     # synchronous path, which retains its per-submit access manifest.
     gen_submit = make_compile_view(out, adreno / 'NativeAdrenoSubmit.cpp', {
-        # UniXNU/Adreno740@fabdf173 only advances fence_issued_ for preemptive
+        # UniXNU/Adreno740@5c79c4f4 only advances fence_issued_ for preemptive
         # submission. In single-ring mode submitFramed owns the sequence.
         # Seed the software prefix from that ring, then keep the upstream
         # active-job scan so imported writes are acquired before retirement.

@@ -1,6 +1,6 @@
 --- a/cpp/pm4-a740/src/sysmem_3d.cpp
 +++ b/cpp/pm4-a740/src/sysmem_3d.cpp
-@@ -3596,15 +3596,10 @@
+@@ -4472,15 +4472,10 @@ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState
          if (lrz.ds_is_s8_only || (ds_test_enable && lrz.pipe_force_late_z)) {
              want_z_mode = A6XX_LATE_Z;
          } else if (fs_kill) {

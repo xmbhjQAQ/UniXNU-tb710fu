@@ -1,7 +1,6 @@
 Subject: [TB710FU] Emit only screen scissor for an unchanged A750 viewport
 
-Origin-Commit: breezeczz/UniXNU-caihong@cc0a82ec2bb4796e007ac712348a45fdab13546a
-Upstream-Ref: UniXNU/NativeMetal@aaaa1f9b3eea57bfb38d30433fcd37c8b524a5e9
+Origin-Commit: breezeczz/UniXNU-caihong@d6e55af82d1837190fa1b8ce22e22ba328f6c66d
 
 Use the emitter's per-pass viewport cache and the existing separate screen
 scissor packet. Restrict reuse to a single slot-zero viewport in single-color A750 passes
@@ -10,7 +9,7 @@ binning, capacity checks and screen-scissor validation intact.
 
 --- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
 +++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-@@ -483,7 +483,8 @@
+@@ -893,7 +893,8 @@ NmEmitStatus emit_render_pipeline_state_binning_dynamic(
      const NmRenderPipelineExt2Payload *ext2 = nullptr);
  NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportScissorPayload &pl);
  NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportScissorPayload *pls,
@@ -18,11 +17,50 @@ binning, capacity checks and screen-scissor validation intact.
 +                                           uint32_t count, uint32_t max_rt_w = 0, uint32_t max_rt_h = 0,
 +                                           bool scissor_only = false);
  NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayload &pl);
+ NmEmitStatus emit_vertex_input_buffers_only(IbWriter &writer, const NmVertexInputPayload &pl);
  NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayload &pl);
- NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slope_scale,
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -8,6 +8,7 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <bit>
++#include <cstddef>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -2565,11 +2566,27 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 }
+                 NmViewportScissorPayload vps[16]{};
+                 std::memcpy(vps, cur_vp_ptr, c.payload_bytes);
++                bool scissor_only = false;
++                if (limits.chip_id == NM_ADRENO750_CHIP_ID && count == 1u &&
++                    !pstate.binning_only && pstate.color_count == 1u &&
++                    !pstate.has_depth_plane && !pstate.has_stencil_plane && !pstate.ds_is_s8_only &&
++                    vps[0].viewport_index == 0u && pstate.last_vp_valid &&
++                    pstate.last_vp_len == c.payload_bytes) {
++                    // Compare all bytes except the four scissor coordinates. This
++                    // includes clip flags, guardband, depth range and signed zeros.
++                    constexpr size_t head = offsetof(NmViewportScissorPayload, scissor_x);
++                    constexpr size_t tail = offsetof(NmViewportScissorPayload, viewport_index);
++                    static_assert(tail - head == 4 * sizeof(uint32_t));
++                    const auto *prev = batch_bytes + hdr.payload_offset + pstate.last_vp_off;
++                    scissor_only = std::memcmp(cur_vp_ptr, prev, head) == 0 &&
++                        std::memcmp(cur_vp_ptr + tail, prev + tail, sizeof(vps[0]) - tail) == 0;
++                }
+                 if (!record_only) {
+                     rs = dst_writer.ensure_budget(28u * count + 16u, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                     if (rs != NM_EMIT_OK) return rs;
+                 }
+-                rs = emit_viewports_scissors_state(dst_writer, vps, count, pstate.rt_w, pstate.rt_h);
++                rs = emit_viewports_scissors_state(dst_writer, vps, count, pstate.rt_w, pstate.rt_h,
++                                                    scissor_only);
+                 if (rs == NM_EMIT_OK) {
+                     if (prof_is_armed()) pstate.dstat.vp_emitted++;
+                     pstate.last_vp_valid = true;
 --- a/cpp/pm4-a740/src/sysmem_3d.cpp
 +++ b/cpp/pm4-a740/src/sysmem_3d.cpp
-@@ -2780,13 +2780,50 @@
+@@ -3590,13 +3590,50 @@ uint32_t calc_guardband_a740(float offset, float scale) {
  
  } // namespace
  
@@ -74,7 +112,7 @@ binning, capacity checks and screen-scissor validation intact.
      if (!pls || count == 0u || count > 16u) {
          return NM_EMIT_ERR_INVALID_ARGUMENT;
      }
-@@ -2820,6 +2857,10 @@
+@@ -3630,6 +3667,10 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
                  }
              }
          }
@@ -85,7 +123,7 @@ binning, capacity checks and screen-scissor validation intact.
          if (pl.viewport_index != i) {
              contiguous_from_zero = false;
          }
-@@ -2946,38 +2987,7 @@
+@@ -3756,38 +3797,7 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
      NmEmitStatus st = writer.emit_context_reg_bunch(bunch, bunch_n);
      if (st != NM_EMIT_OK) return st;
  
@@ -125,42 +163,3 @@ binning, capacity checks and screen-scissor validation intact.
  }
  
  NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportScissorPayload &pl) {
---- a/cpp/pm4-a740/src/emitter.cpp
-+++ b/cpp/pm4-a740/src/emitter.cpp
-@@ -7,6 +7,7 @@
- 
- #include <atomic>
- #include <bit>
-+#include <cstddef>
- #include <cstdio>
- #include <cstdlib>
- #include <cstring>
-@@ -1398,11 +1399,27 @@
-                 }
-                 NmViewportScissorPayload vps[16]{};
-                 std::memcpy(vps, cur_vp_ptr, c.payload_bytes);
-+                bool scissor_only = false;
-+                if (limits.chip_id == NM_ADRENO750_CHIP_ID && count == 1u &&
-+                    !pstate.binning_only && pstate.color_count == 1u &&
-+                    !pstate.has_depth_plane && !pstate.has_stencil_plane && !pstate.ds_is_s8_only &&
-+                    vps[0].viewport_index == 0u && pstate.last_vp_valid &&
-+                    pstate.last_vp_len == c.payload_bytes) {
-+                    // Compare all bytes except the four scissor coordinates. This
-+                    // includes clip flags, guardband, depth range and signed zeros.
-+                    constexpr size_t head = offsetof(NmViewportScissorPayload, scissor_x);
-+                    constexpr size_t tail = offsetof(NmViewportScissorPayload, viewport_index);
-+                    static_assert(tail - head == 4 * sizeof(uint32_t));
-+                    const auto *prev = batch_bytes + hdr.payload_offset + pstate.last_vp_off;
-+                    scissor_only = std::memcmp(cur_vp_ptr, prev, head) == 0 &&
-+                        std::memcmp(cur_vp_ptr + tail, prev + tail, sizeof(vps[0]) - tail) == 0;
-+                }
-                 if (!record_only) {
-                     rs = dst_writer.ensure_budget(28u * count + 16u, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
-                     if (rs != NM_EMIT_OK) return rs;
-                 }
--                rs = emit_viewports_scissors_state(dst_writer, vps, count, pstate.rt_w, pstate.rt_h);
-+                rs = emit_viewports_scissors_state(dst_writer, vps, count, pstate.rt_w, pstate.rt_h,
-+                                                    scissor_only);
-                 if (rs == NM_EMIT_OK) {
-                     pstate.last_vp_valid = true;
-                     pstate.last_vp_off = c.payload_offset;

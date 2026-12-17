@@ -367,9 +367,11 @@ int loadFirmwareImage()
     Tb710fuIrisVfsFirmware *fw = IONewZero(Tb710fuIrisVfsFirmware, 1);
     if (!fw) return -ENOMEM;
     int rc = tb710fu_iris_read_vfs_firmware(fw);
-    for (unsigned wait = 0; (rc == EAGAIN || rc == ENOENT) && wait < 150; ++wait) {
-        IOSleep(100);
-        rc = tb710fu_iris_read_vfs_firmware(fw);
+    if (!tb710fu_iris_has_addon_firmware()) {
+        for (unsigned wait = 0; (rc == EAGAIN || rc == ENOENT) && wait < 150; ++wait) {
+            IOSleep(100);
+            rc = tb710fu_iris_read_vfs_firmware(fw);
+        }
     }
     if (rc) {
         tb710fu_iris_release_vfs_firmware(fw);
@@ -841,11 +843,12 @@ extern "C" unsigned tb710fu_iris33_report(char *dst, size_t size)
     const uint32_t asid = ((uint32_t)tb710fu_video_stats[2] >> 8) & 0xffu;
     const uint32_t oas  = ((uint32_t)tb710fu_video_stats[2] >> 24) & 0xffu;
     int n = snprintf(dst, size,
-        "TB710FU iris33-video: phase=%u stage=%d err=%d cb=%u asid=%u oas=%u fault=%#x irqs=%d passes=%d core=%d sys_err=%#x susp=%d res=%d fw_rc=%d cc=%#x scm=(%d,%d) rpmh=%d bufs=%d pages=%d vtpv_rc=%d\n",
+        "TB710FU iris33-video: phase=%u stage=%d err=%d cb=%u asid=%u oas=%u fault=%#x irqs=%d passes=%d core=%d sys_err=%#x susp=%d res=%d fw_rc=%d addon=%d/%d cc=%#x scm=(%d,%d) rpmh=%d bufs=%d pages=%d vtpv_rc=%d\n",
         p, tb710fu_video_stats[0], tb710fu_video_stats[1], bank, asid, oas,
         tb710fu_video_smmu_fault, tb710fu_video_stats[3], tb710fu_video_stats[4],
         tb710fu_video_stats[5], tb710fu_video_stats[6], tb710fu_video_stats[8],
         tb710fu_video_stats[9], tb710fu_video_stats[10],
+        tb710fu_iris_has_addon_firmware(), tb710fu_video_stats[18],
         tb710fu_video_stats[11], tb710fu_video_stats[12], tb710fu_video_stats[13],
         tb710fu_video_stats[14], tb710fu_video_stats[17], tb710fu_video_stats[16],
         tb710fu_vtpv_attach_rc);
@@ -894,6 +897,10 @@ extern "C" void tb710fu_iris33_start(void)
     unsigned enable = 1;
     PE_parse_boot_argn("tb710fu-iris33", &enable, sizeof enable);
     if (enable) {
+        /* Synchronously pre-inflate and SHA-256 verify vpu33_4v.mbn from the
+         * NGPUADD2 RAM addon BEFORE native_gpu_addon_release() runs on launchd
+         * execve, keeping a persistent kernel copy across suspend/resume cycles. */
+        tb710fu_video_stats[18] = tb710fu_iris_prepare_addon_firmware();
         (void)tb710fu_iris33_trigger(1);
     }
 }

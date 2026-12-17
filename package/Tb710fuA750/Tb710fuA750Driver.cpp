@@ -73,6 +73,8 @@ void native_adreno_set_restart(NativeAdrenoRestart, void *);
 void native_adreno_gpu_interrupt(uint32_t);
 uint32_t native_adreno_publish_stats(uint32_t *);
 bool native_adreno_fences(uint32_t *, uint32_t *);
+uint64_t tb710fu_touch_last_mach(void);
+bool tb710fu_backlight_is_off(void);
 void tb710fu_a750_accelerator_init(void) __asm__("__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp");
 IOService *native_adreno_accelerator_allocate(void);
 unsigned native_adreno_accelerator_instance_size(void);
@@ -350,6 +352,8 @@ uint32_t gCoherenceStage = 0;
 uint32_t gCoherenceCounts[2][3] = {};
 uint32_t gDcvsState = 0, gDcvsPeakMHz = 0, gDcvsBusy = 0;
 uint64_t gDcvsDisplayWaitMach = 0;
+volatile uint64_t gDcvsPendingSubmitWake = 0;
+volatile uint32_t gDcvsSubmitWakes = 0;
 int gDcvsTempDeciC = 0;
 uint32_t gDcvsBcl = 0;
 
@@ -445,10 +449,30 @@ int cpRead32(void *cookie, uint32_t reg, uint32_t *value)
     return io.read32(io.cookie, ShengGmuGpu, static_cast<size_t>(reg) * 4u, value);
 }
 
+// Fast cold-start wakeup when a GPU submission arrives while GX is parked at
+// idle clocks (<= level 2 / 231-310 MHz) with a lit panel. Zero overhead once
+// the GPU is already active (>= level 3).
+void notifyGpuSubmit()
+{
+    if (!__atomic_load_n(&gGraphicsLive, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_load_n(&gDcvsState, __ATOMIC_ACQUIRE) != 3u) return;
+    if (__atomic_load_n(&native_gpu_dcvs[1], __ATOMIC_RELAXED) > 2u) return;
+    if (tb710fu_backlight_is_off()) return;
+    const uint64_t now = mach_absolute_time();
+    const uint64_t stamp = now ? now : 1ull;
+    uint64_t empty = 0;
+    if (__atomic_compare_exchange_n(&gDcvsPendingSubmitWake, &empty, stamp, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        tb710fu_interaction_started(stamp);
+    }
+}
+
 int cpWrite32(void *cookie, uint32_t reg, uint32_t value)
 {
     const auto &io = *static_cast<const ShengGmuIo *>(cookie);
-    return io.write32(io.cookie, ShengGmuGpu, static_cast<size_t>(reg) * 4u, value);
+    const int rc = io.write32(io.cookie, ShengGmuGpu, static_cast<size_t>(reg) * 4u, value);
+    if (!rc && reg == TB_CP_CP_RB_WPTR) notifyGpuSubmit();
+    return rc;
 }
 
 int hfiCoreRead32(uint32_t reg, uint32_t &value)
@@ -1738,14 +1762,13 @@ bool sendDcvsVote(unsigned level)
     return true;
 }
 
-extern "C" uint64_t tb710fu_touch_last_mach(void);
-extern "C" bool tb710fu_backlight_is_off(void);
-
 void dcvsWorker(void *, wait_result_t)
 {
     constexpr uint32_t kBusyMask = 0x23b0eu, kCtrSel = 0x1f841u, kCtrEn = 0x1f840u, kBusyLo = 0x1f844u;
     constexpr unsigned kTop = (sizeof(kTbGpuMHz) / sizeof(kTbGpuMHz[0])) - 1u;
     constexpr unsigned kMediumLevel = 6u; // 578 MHz
+    constexpr unsigned kUiAnimLevel = 9u; // 720 MHz
+    constexpr int kColdWakeMaxTemp = 750; // 75.0C: cold-wake boost thermal gate
     constexpr uint64_t kDownshiftNs = 180000000ull;
     IOMemoryMap *thermal = mapMmio(kTbGpuThermalBase, 0x100);
     if (!thermal) { __atomic_store_n(&gDcvsState, 5u, __ATOMIC_RELAXED); thread_terminate(current_thread()); return; }
@@ -1775,12 +1798,15 @@ void dcvsWorker(void *, wait_result_t)
     PE_parse_boot_argn("gpu-stock-dvfs", &stockDvfs, sizeof(stockDvfs));
     unsigned ceiling = 4u, level = 1u;
     uint64_t prevTime = mach_absolute_time(), quietNs = 0, lastFenceTime = 0, highRateTime = 0;
-    uint64_t downshiftNs = 0;
+    uint64_t downshiftNs = 0, uiAnimHoldUntil = 0, uiAnimHoldAbs = 0, uiAnimHoldSaverAbs = 0;
+    nanoseconds_to_absolutetime(200000000ull, &uiAnimHoldAbs);
+    nanoseconds_to_absolutetime(100000000ull, &uiAnimHoldSaverAbs);
     uint32_t prevSub = 0, prevRet = 0;
     (void)native_adreno_fences(&prevSub, &prevRet);
+    uint32_t prevOver8 = native_adreno_job_time[2];
     bool cooling = false;
     native_gpu_dcvs[0] = 1u;
-    __atomic_store_n(&gDcvsState, 3u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gDcvsState, 3u, __ATOMIC_RELEASE);
     __atomic_store_n(&gDcvsPeakMHz, kTbGpuMHz[level], __ATOMIC_RELAXED);
 
     uint64_t idleSleepMs = (stockDvfs == 1u) ? 16u : 32u;
@@ -1788,7 +1814,12 @@ void dcvsWorker(void *, wait_result_t)
         tb710fu_governor_wait(static_cast<uint32_t>(idleSleepMs), prevTime);
         uint32_t ticks = 0;
         if (!hfiHealthy() || hfiCoreRead32(kBusyLo, ticks)) break;
-        const uint64_t now = mach_absolute_time();
+        const uint64_t submitWake = __atomic_exchange_n(&gDcvsPendingSubmitWake, 0ull, __ATOMIC_ACQ_REL);
+        uint64_t now = mach_absolute_time();
+        if (now <= prevTime) {
+            IODelay(1);
+            now = mach_absolute_time();
+        }
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(now - prevTime, &ns);
         const uint64_t busyNs = uint64_t(uint32_t(ticks - prev)) * 625u / 12u;
@@ -1803,7 +1834,7 @@ void dcvsWorker(void *, wait_result_t)
         if (!ok || temp >= kCoolTemp) cooling = true;
         else if (temp <= kResumeTemp) cooling = false;
 
-        if (stockDvfs == 1u && !gDcvsBcl && gGraphicsLive && !cooling && ok) {
+        if (stockDvfs == 1u && !gDcvsBcl && __atomic_load_n(&gGraphicsLive, __ATOMIC_ACQUIRE) && !cooling && ok) {
             const uint32_t cmd[3] = {11u, 1u, 1u};
             uint32_t hdr = 0, err = 0;
             const auto r = hfiExchange(11u, cmd, 3u, hdr, err);
@@ -1823,6 +1854,9 @@ void dcvsWorker(void *, wait_result_t)
             // tick. Count consecutive frames too, without boosting an isolated job.
             if (subDelta >= 2u || consecutiveFrame) highRateTime = now;
         }
+        const uint32_t curOver8 = native_adreno_job_time[2];
+        const uint32_t over8Delta = curOver8 - prevOver8;
+        prevOver8 = curOver8;
         uint64_t fenceAgeNs = 1000000000ull;
         if (lastFenceTime && now >= lastFenceTime) {
             absolutetime_to_nanoseconds(now - lastFenceTime, &fenceAgeNs);
@@ -1846,8 +1880,8 @@ void dcvsWorker(void *, wait_result_t)
         if (lastDispWait && now >= lastDispWait) {
             absolutetime_to_nanoseconds(now - lastDispWait, &displayWaitAgeNs);
         }
-        const bool dispBoost = screenOn && (displayWaitAgeNs <= 120000000ull ||
-                                             highRateAgeNs <= (saver ? 80000000ull : 160000000ull));
+        const bool highRateAnim = screenOn && highRateAgeNs <= (saver ? 80000000ull : 160000000ull);
+        const bool dispBoost = screenOn && (displayWaitAgeNs <= 120000000ull || highRateAnim);
         const uint64_t busy = ok ? (busyNs < ns ? busyNs : ns) : 0u;
         const unsigned pct = ok ? static_cast<unsigned>((busy * 100u) / ns) : 0u;
         __atomic_store_n(&gDcvsBusy, pct, __ATOMIC_RELAXED);
@@ -1855,10 +1889,38 @@ void dcvsWorker(void *, wait_result_t)
         // UI floors only apply with a lit panel and a successful BCL handshake.
         // Background compute still scales on real GPU busy time.
         const bool extended = (stockDvfs == 1u && ceiling == kTop);
-        const unsigned uiFloor = (extended && ok && (dispBoost || touchBoost))
-                                     ? policy.gpuFloor
-                                     : ((screenOn && extended && ok && fenceAgeNs <= 150000000ull) ? 4u : 1u);
-        idleSleepMs = (extended && (dispBoost || touchBoost) && !cooling)
+        // Cold-wake boost from idle (231-310 MHz, level <= 2) -> 578 MHz (level 6;
+        // 422 MHz in Saver) immediately on CP_RB_WPTR submit when temp < 75C so
+        // Frame 1 of UI animations never stalls at idle clocks (caihong v421-v423).
+        const bool coldWake = (submitWake != 0ull) && screenOn && extended && ok &&
+                              !cooling && level <= 2u && temp < kColdWakeMaxTemp;
+        if (coldWake) __atomic_fetch_add(&gDcvsSubmitWakes, 1u, __ATOMIC_RELAXED);
+        // Active high-rate UI animation boost: hold up to 720 MHz (level 9; clamped
+        // to 680 MHz in Saver and strictly subject to thermal caps below) when a
+        // 120/144 Hz animation sees >8 ms GPU frames or sustained busy load.
+        if (screenOn && extended && ok && !cooling && highRateAnim &&
+            (over8Delta >= 1u || pct >= 35u || (dispBoost && pct >= 25u))) {
+            uiAnimHoldUntil = now + (saver ? uiAnimHoldSaverAbs : uiAnimHoldAbs);
+        }
+        const bool uiAnimBoost = screenOn && extended && ok && !cooling &&
+                                 (now < uiAnimHoldUntil) && (dispBoost || touchBoost || highRateAnim);
+        unsigned uiFloor = (extended && ok && (dispBoost || touchBoost))
+                               ? policy.gpuFloor
+                               : ((screenOn && extended && ok && fenceAgeNs <= 150000000ull) ? 4u : 1u);
+        if (coldWake) {
+            const unsigned wakeFloor = saver ? policy.gpuFloor : kMediumLevel;
+            if (uiFloor < wakeFloor) uiFloor = wakeFloor;
+        }
+        if (uiAnimBoost) {
+            const unsigned animFloor = (over8Delta >= 1u || pct >= 40u)
+                                           ? kUiAnimLevel
+                                           : ((pct >= 20u || mode == TbPower::Performance)
+                                                  ? ((mode == TbPower::Performance && pct >= 25u) ? 8u : 7u)
+                                                  : policy.gpuFloor);
+            if (uiFloor < animFloor) uiFloor = animFloor;
+        }
+        if (uiFloor > ceiling) uiFloor = ceiling;
+        idleSleepMs = (extended && (dispBoost || touchBoost || coldWake || uiAnimBoost) && !cooling)
                           ? 6u
                           : ((level == 1u && !cooling && !touchBoost && !dispBoost && pct < 3u && fenceAgeNs >= 400000000ull)
                                  ? (screenOn && extended ? policy.idleGpuMs : 40u)
@@ -1866,7 +1928,7 @@ void dcvsWorker(void *, wait_result_t)
         const unsigned activeFloor = (pct >= 35u && kMediumLevel > uiFloor) ? kMediumLevel : uiFloor;
         // Downshift only when the next OPP should stay below the 55% ramp-up
         // threshold. A dwell time avoids reacting to gaps between frames.
-        const bool canDownshift = !cooling && (pct >= 20u || touchBoost || dispBoost) && pct < 55u &&
+        const bool canDownshift = !cooling && (pct >= 20u || touchBoost || dispBoost || uiAnimBoost) && pct < 55u &&
             level > activeFloor && busy * kTbGpuMHz[level] * 100u <= ns * kTbGpuMHz[level - 1u] * 50u;
         downshiftNs = canDownshift ? downshiftNs + ns : 0u;
         unsigned target = level;
@@ -1880,7 +1942,7 @@ void dcvsWorker(void *, wait_result_t)
         } else if (pct >= 55u) {
             target = (level + 1u <= ceiling) ? level + 1u : ceiling;
             quietNs = 0;
-        } else if (pct >= 20u || touchBoost || dispBoost) {
+        } else if (pct >= 20u || touchBoost || dispBoost || coldWake || uiAnimBoost) {
             if (pct >= 35u && level < kMediumLevel && level < ceiling) target = level + 1u;
             else if (level < uiFloor) target = uiFloor;
             else if (downshiftNs >= kDownshiftNs) target = level - 1u;
@@ -1996,12 +2058,12 @@ IOReturn stagePublishGraphics()
         accel->release();
         return kr;
     }
-    gGraphicsLive = true;
+    __atomic_store_n(&gGraphicsLive, true, __ATOMIC_RELEASE);
     if (cpWrite32(&io, TB_CP_RBBM_INT_CLEAR_CMD, TB_CP_A750_GPU_IRQ_MASK) ||
         cpWrite32(&io, TB_CP_RBBM_INT_0_MASK, TB_CP_A750_GPU_IRQ_MASK) || io.barrier(io.cookie)) {
         accel->detach(platform);
         accel->release();
-        gGraphicsLive = false;
+        __atomic_store_n(&gGraphicsLive, false, __ATOMIC_RELEASE);
         return kIOReturnIOError;
     }
     accel->registerService();
@@ -2175,10 +2237,11 @@ extern "C" void tb710fu_a750_report(void)
            native_adreno_metal_diag.opener[0], native_adreno_metal_diag.opener[1], native_adreno_metal_diag.opener[2],
            native_adreno_metal_diag.starter[0], native_adreno_metal_diag.starter[1], native_adreno_metal_diag.starter[2],
            native_adreno_metal_diag.name_reader, native_adreno_metal_diag.report);
-    printf("TB710FU A750: llcc gfx=%u(v=%08x b=%u r=%04x/%08x) htw=%u dcvs state=%u lvl=%u mhz=%u peak=%u busy=%u%% temp=%d.%dC bcl=%u\n",
+    printf("TB710FU A750: llcc gfx=%u(v=%08x b=%u r=%04x/%08x) htw=%u dcvs state=%u lvl=%u mhz=%u peak=%u busy=%u%% temp=%d.%dC bcl=%u wakes=%u\n",
            gLlccGfx.stage, gLlccGfx.version, gLlccGfx.banks, gLlccGfx.route[0], gLlccGfx.route[1], gLlccHtw.stage,
            gDcvsState, native_gpu_dcvs[1],
            native_gpu_dcvs[1] < (sizeof(kTbGpuMHz) / sizeof(kTbGpuMHz[0])) ? kTbGpuMHz[native_gpu_dcvs[1]] : 0u,
            gDcvsPeakMHz, gDcvsBusy, gDcvsTempDeciC / 10,
-           gDcvsTempDeciC >= 0 ? (gDcvsTempDeciC % 10) : ((-gDcvsTempDeciC) % 10), gDcvsBcl);
+           gDcvsTempDeciC >= 0 ? (gDcvsTempDeciC % 10) : ((-gDcvsTempDeciC) % 10), gDcvsBcl,
+           __atomic_load_n(&gDcvsSubmitWakes, __ATOMIC_RELAXED));
 }

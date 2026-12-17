@@ -36,12 +36,19 @@ jobs:
           ref: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
           path: .work/UniXNU
           persist-credentials: false
-      - name: Check out the pinned official Adreno740 R16 driver
+      - name: Check out the pinned official Adreno740 PR 38 driver
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: UniXNU/Adreno740
-          ref: fabdf173f4de125f4e5d09c961539658694e95f6
+          ref: 5c79c4f4097b2acf7f0cf0d93f774d39a4fa677e
           path: .work/Adreno740
+          persist-credentials: false
+      - name: Check out the pinned official ArmSmmu4K PR 5 kit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/ArmSmmu4K
+          ref: 07cc0d00fde56a0c7623f32204ad83d7123d2ad8
+          path: .work/ArmSmmu4K
           persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:

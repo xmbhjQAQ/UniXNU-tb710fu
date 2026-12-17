@@ -1,6 +1,6 @@
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -16134,9 +16134,11 @@
+@@ -18767,9 +18767,11 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
          memset(&fn->_fsPrefetch, 0, sizeof(fn->_fsPrefetch));
          // Always populate ij_write_disable & end_of_quad even when num_sampler_prefetch == 0
          // (Mesa tu_shader.cc:2347; QuartzCore fixed_frag_lph_cph sets eoq=1 with count=0, #337).

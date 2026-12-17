@@ -137,7 +137,8 @@ def main():
     if not catalog.is_symlink():
         raise SystemExit('Expected the fixed framework catalog link in the resolved tree')
     framework = catalog.resolve().parent
-    smmu_kit = framework / 'kits/ArmSmmu4K'
+    smmu_override = device / '.work/ArmSmmu4K'
+    smmu_kit = smmu_override if smmu_override.is_dir() else framework / 'kits/ArmSmmu4K'
 
     for record in (RECORD_C, RECORD_CPP, RECORD_BSD):
         if not record.is_file():

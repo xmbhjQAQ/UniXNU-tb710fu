@@ -1,6 +1,6 @@
 --- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
 +++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
-@@ -515,6 +515,13 @@
+@@ -526,6 +526,13 @@ typedef struct NmAirReflArgument {
      uint32_t is_multisampled;
  } NmAirReflArgument;
  
@@ -14,7 +14,7 @@
  typedef struct NmAirInspectedReflection {
      uint32_t                stage;        /* NmAirShaderStage */
      NmAirReflArgument      *arguments;
-@@ -523,6 +530,8 @@
+@@ -534,6 +541,8 @@ typedef struct NmAirInspectedReflection {
      uint32_t                type_count;
      NmAirReflStructMember  *members;
      uint32_t                member_count;
@@ -25,7 +25,7 @@
  NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
 --- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-@@ -1375,8 +1375,21 @@
+@@ -1667,8 +1667,21 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
      ReflArenaBuilder arena{mod, {}, {}};
      std::vector<NmAirReflArgument> args_out;
      args_out.reserve(entry->inputs.size());
@@ -47,7 +47,7 @@
          if (raw_a.kind != nm::air::AirArgKind::Buffer &&
              raw_a.kind != nm::air::AirArgKind::ArgumentBuffer &&
              raw_a.kind != nm::air::AirArgKind::Texture &&
-@@ -1505,6 +1518,7 @@
+@@ -1799,6 +1812,7 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
      out_refl->arguments = dup_vec(args_out, &out_refl->argument_count, oom);
      out_refl->types = dup_vec(arena.types, &out_refl->type_count, oom);
      out_refl->members = dup_vec(arena.members, &out_refl->member_count, oom);
@@ -55,7 +55,7 @@
      if (oom) {
          nm_air_free_inspected_reflection(out_refl);
          return NM_AIR_ERR_OUT_OF_MEMORY;
-@@ -1517,6 +1531,7 @@
+@@ -1811,6 +1825,7 @@ void nm_air_free_inspected_reflection(NmAirInspectedReflection *refl) {
      std::free(refl->arguments);
      std::free(refl->types);
      std::free(refl->members);
@@ -65,7 +65,7 @@
  
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -8888,6 +8888,7 @@
+@@ -9929,6 +9929,7 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
      // Pipeline reflection arguments from AIR metadata, built on first request (guarded by _lock).
      NSArray<NMV2Argument *> *_airReflectionArguments;
      BOOL _hasAirReflectionArguments;
@@ -73,7 +73,7 @@
      NSData *_ir3Bytecode;  // Must be non-empty compiled A740 IR3 before PSO creation (Contract 7)
      NSData *_immWordsData; // Optional IR3 immediate constant words (multiple of 4B)
      uint32_t _immConstOffsetVec4;
-@@ -16951,6 +16952,18 @@
+@@ -19205,6 +19206,18 @@ struct NMV2ReflectionObjectBuilder {
  };
  #endif
  
@@ -92,7 +92,7 @@
  @implementation NMV2Function
  + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLFunction"; }
  - (instancetype)init {
-@@ -16988,8 +17001,16 @@
+@@ -19248,8 +19261,16 @@ struct NMV2ReflectionObjectBuilder {
  - (MTLFunctionOptions)options { return _options; }
  - (MTLPatchType)patchType { return MTLPatchTypeNone; }
  - (NSInteger)patchControlPointCount { return 0; }
@@ -111,7 +111,7 @@
  - (NSData *)_pluginReturnDataLocked {
      NMV2_LOCK(self) {
          return _pluginReturnData;
-@@ -17156,6 +17177,7 @@
+@@ -19416,6 +19437,7 @@ struct NMV2ReflectionObjectBuilder {
          fcSnap = _constantValuesSnapshot;
      }
      NSArray<NMV2Argument *> *built = @[];
@@ -119,7 +119,7 @@
  #if NM_V2_HAS_AIR_COMPILER
      if (mlData.length > 0 && fnName.length > 0) {
          std::vector<NmAirFuncConstValue> fcBuf;
-@@ -17172,6 +17194,17 @@
+@@ -19432,6 +19454,17 @@ struct NMV2ReflectionObjectBuilder {
              return @[];
          }
          built = NMV2ReflectionObjectBuilder(inspected).arguments();
@@ -137,7 +137,7 @@
          nm_air_free_inspected_reflection(&inspected);
      }
  #else
-@@ -17182,6 +17215,7 @@
+@@ -19442,6 +19475,7 @@ struct NMV2ReflectionObjectBuilder {
      NMV2_LOCK(self) {
          if (!_hasAirReflectionArguments) {
              _airReflectionArguments = built;
@@ -145,7 +145,7 @@
              _hasAirReflectionArguments = YES;
          }
          return _airReflectionArguments ?: @[];
-@@ -17745,6 +17779,7 @@
+@@ -20021,6 +20055,7 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
          fn->_stitchReturnType = src->_stitchReturnType;
          fn->_airReflectionArguments = src->_airReflectionArguments;
          fn->_hasAirReflectionArguments = src->_hasAirReflectionArguments;

@@ -1,81 +1,77 @@
 Subject: [TB710FU] Keep high-coverage A750 linear composition in GMEM
 
-Origin-Commit: breezeczz/UniXNU-caihong@cc0a82ec2bb4796e007ac712348a45fdab13546a
-Upstream-Ref: UniXNU/NativeMetal@aaaa1f9b3eea57bfb38d30433fcd37c8b524a5e9
+Origin-Commit: breezeczz/UniXNU-caihong@d6e55af82d1837190fa1b8ce22e22ba328f6c66d
 
-Change only the pre-VSC replay cost decision for measured linear load/store
-workloads. Keep framebuffer fetch on the existing non-VSC GMEM recorder.
-Retain the descriptor, side-effect, barrier, tile budget and capacity checks.
+Complement v424's LinearFbAdaptTracker (<=32 draws) by keeping measured
+128..512-draw 3200x2000 linear BGRA8 Load+Store composition passes in GMEM
+when scissor coverage exceeds threshold. Retain all descriptor, barrier,
+tile budget and capacity checks.
 
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
-@@ -3618,6 +3618,59 @@
-                         }
-                         const uint32_t gmem_fb_fetch_mask = scan_pass_fb_fetch_mask(ci, cur_end_ci);
-                         const bool is_fb_fetch_pass = (gmem_fb_fetch_mask != 0u || has_fb_fetch_barrier);
-+                        // Single-target A750 composition can amortize tile replay by
-+                        // blending on chip. Scissor area is an upper bound on coverage,
-+                        // not a count of shaded pixels. Limit replay to small direct draws.
-+                        auto prefer_linear_composition = [&]() -> bool {
-+                            if (limits.chip_id != NM_ADRENO750_CHIP_ID || !limits.enable_gmem_ib2 ||
-+                                gmem_fb_fetch_mask != 1u || raster_order_feedback || has_general_midpass_barrier ||
-+                                rp.color_count != 1u || rp.has_depth_stencil || has_sep_stencil ||
-+                                rp.sample_count != 1u || rp.reserved > 1u || resolve_mask ||
-+                                fused_spans.size() != 1u || !cur_pass_oq.slots.empty() ||
-+                                gmem_active_tiles <= 4u || plan.total_tiles > 10u ||
-+                                pass_draw_count < 128u || pass_draw_count > 512u || fb_fetch_barrier_count > 96u)
-+                                return false;
-+
-+                            const auto &rt = rp.colors[0];
-+                            const uint64_t area = static_cast<uint64_t>(rp.render_width) * rp.render_height;
-+                            if (rt.layout != NM_LAYOUT_LINEAR || rt.pixel_format != NM_FMT_BGRA8_UNORM ||
-+                                rt.load_action != NM_LOAD_ACTION_LOAD || rt.store_action != NM_STORE_ACTION_STORE ||
-+                                !rt.va || rt.width != rp.render_width || rt.height != rp.render_height ||
-+                                area < 5000000u || area > 6400000u ||
-+                                rp.render_width % NM_A740_GMEM_ALIGN_W || rp.render_height % NM_A740_GMEM_ALIGN_H ||
-+                                rt.stride_bytes < 4ULL * rp.render_width ||
-+                                rt.size_bytes < static_cast<uint64_t>(rt.stride_bytes) * rp.render_height)
-+                                return false;
-+
-+                            uint64_t footprint = 0, scissor = area, vertices = 0;
-+                            for (uint32_t j = ci + 1u; j < cur_end_ci; ++j) {
-+                                const auto &c = commands[j];
-+                                if (c.opcode == NM_CMD_SET_VIEWPORT_SCISSOR) {
-+                                    if (c.payload_bytes != sizeof(NmViewportScissorPayload)) return false;
-+                                    NmViewportScissorPayload vp{};
-+                                    std::memcpy(&vp, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(vp));
-+                                    if (vp.viewport_index || vp.viewport_count > 1u) return false;
-+                                    scissor = static_cast<uint64_t>(std::min(vp.scissor_w, rp.render_width)) *
-+                                              std::min(vp.scissor_h, rp.render_height);
-+                                } else if (c.opcode == NM_CMD_DRAW_PRIMITIVES ||
-+                                           c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES) {
-+                                    const bool indexed = c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES;
-+                                    const uint32_t count = indexed ? static_cast<uint32_t>(c.inline_args[2])
-+                                                                   : static_cast<uint32_t>(c.inline_args[1] >> 32);
-+                                    const uint32_t instances = indexed ? static_cast<uint32_t>(c.inline_args[2] >> 32)
-+                                                                       : static_cast<uint32_t>(c.inline_args[2]);
-+                                    vertices += static_cast<uint64_t>(count) * instances;
-+                                    if (vertices > 16384u) return false;
-+                                    if (count && instances) footprint += scissor;
-+                                } else if (c.opcode == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
-+                                           c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
-+                                    return false;
-+                                }
-+                            }
-+                            // The 480-draw A/B sweep crossed over between 2.25 and
-+                            // 4.5 screens. Require more coverage for frequent fetches.
-+                            return footprint >= area * (fb_fetch_barrier_count <= 32u ? 5u : 10u);
-+                        };
-                         // Pre-VSC FB-fetch cost guard (`nm04a`): without HW VSC tile-visibility
-                         // culling (`nm04b`), high-tile (>4 tiles) multi-draw / multi-barrier FB-fetch
-                         // passes replay every draw & WFI across every tile. Demote those high-tile
-@@ -3631,7 +3684,8 @@
-                                 gmem_active_tiles > 4u &&
-                                 (pass_draw_count >= 4u ||
-                                  fb_fetch_barrier_count >= 2u ||
--                                 static_cast<uint64_t>(fb_fetch_barrier_count) * gmem_active_tiles > 12ULL)) {
-+                                 static_cast<uint64_t>(fb_fetch_barrier_count) * gmem_active_tiles > 12ULL) &&
-+                                !prefer_linear_composition()) {
-                                 fb_fetch_pre_vsc_demote = true;
+@@ -5666,6 +5666,65 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     pending_fb_probe_sig = sig;
+                                 }
                              }
-                         }
++                            // Single-target A750 composition (TB710FU 3200x2000 128..512-draw
++                            // linear BGRA8 Load+Store passes) amortizes tile replay by blending
++                            // on chip. Scissor area is an upper bound on coverage, not shaded
++                            // pixels. Limit promotion to small direct draws.
++                            auto prefer_linear_composition = [&]() -> bool {
++                                if (sDisableA750LinearFbGmem || limits.chip_id != NM_ADRENO750_CHIP_ID ||
++                                    !limits.enable_gmem_ib2 || gmem_fb_fetch_mask != 1u ||
++                                    raster_order_feedback || has_general_midpass_barrier ||
++                                    rp.color_count != 1u || rp.has_depth_stencil || has_sep_stencil ||
++                                    rp.sample_count != 1u || rp.reserved > 1u || resolve_mask ||
++                                    fused_spans.size() != 1u || !cur_pass_oq.slots.empty() ||
++                                    gmem_active_tiles <= 4u || plan.total_tiles > 10u ||
++                                    pass_draw_count < 128u || pass_draw_count > 512u ||
++                                    fb_fetch_barrier_count > 96u)
++                                    return false;
++
++                                const auto &rt = rp.colors[0];
++                                const uint64_t area = static_cast<uint64_t>(rp.render_width) * rp.render_height;
++                                if (rt.layout != NM_LAYOUT_LINEAR || rt.pixel_format != NM_FMT_BGRA8_UNORM ||
++                                    rt.load_action != NM_LOAD_ACTION_LOAD || rt.store_action != NM_STORE_ACTION_STORE ||
++                                    !rt.va || rt.width != rp.render_width || rt.height != rp.render_height ||
++                                    area < 5000000u || area > 6400000u ||
++                                    rp.render_width % NM_A740_GMEM_ALIGN_W || rp.render_height % NM_A740_GMEM_ALIGN_H ||
++                                    rt.stride_bytes < 4ULL * rp.render_width ||
++                                    rt.size_bytes < static_cast<uint64_t>(rt.stride_bytes) * rp.render_height)
++                                    return false;
++
++                                uint64_t footprint = 0, scissor = area, vertices = 0;
++                                for (uint32_t j = ci + 1u; j < cur_end_ci; ++j) {
++                                    const auto &c = commands[j];
++                                    if (c.opcode == NM_CMD_SET_VIEWPORT_SCISSOR) {
++                                        if (c.payload_bytes != sizeof(NmViewportScissorPayload)) return false;
++                                        NmViewportScissorPayload vp{};
++                                        std::memcpy(&vp, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(vp));
++                                        if (vp.viewport_index || vp.viewport_count > 1u) return false;
++                                        scissor = static_cast<uint64_t>(std::min(vp.scissor_w, rp.render_width)) *
++                                                  std::min(vp.scissor_h, rp.render_height);
++                                    } else if (c.opcode == NM_CMD_DRAW_PRIMITIVES ||
++                                               c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES) {
++                                        const bool indexed = c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES;
++                                        const uint32_t count = indexed ? static_cast<uint32_t>(c.inline_args[2])
++                                                                       : static_cast<uint32_t>(c.inline_args[1] >> 32);
++                                        const uint32_t instances = indexed ? static_cast<uint32_t>(c.inline_args[2] >> 32)
++                                                                           : static_cast<uint32_t>(c.inline_args[2]);
++                                        vertices += static_cast<uint64_t>(count) * instances;
++                                        if (vertices > 16384u) return false;
++                                        if (count && instances) footprint += scissor;
++                                    } else if (c.opcode == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
++                                               c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
++                                        return false;
++                                    }
++                                }
++                                // The 480-draw A/B sweep crossed over between 2.25 and
++                                // 4.5 screens. Require more coverage for frequent fetches.
++                                return footprint >= area * (fb_fetch_barrier_count <= 32u ? 5u : 10u);
++                            };
++                            if (!a750_linear_heavy_fb_keep_gmem && prefer_linear_composition()) {
++                                a750_linear_heavy_fb_keep_gmem = true;
++                            }
+                             // Keep A750 multi-MRT / depth-attached FB-fetch passes in GMEM+VSC+LRZ
+                             // (in SYSMEM, every intra-pass FB-fetch barrier flushes CCU to DRAM across
+                             // the full surface, turning 35-79 draw passes into 35-73ms!).

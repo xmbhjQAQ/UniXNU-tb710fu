@@ -1,22 +1,10 @@
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -33996,6 +34053,14 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
-     if (srcUtf8 && srcUtf8.length > 0) {
-         NSString *cacheKeyArgs = nil;
-         NSString *compileArgs = nm_v2_msl_compile_args(options, &cacheKeyArgs);
-+        const BOOL wantsCiHeader = [source containsString:@"CIKernelMetalLib.h"];
-+        if (wantsCiHeader && ![compileArgs containsString:@"CoreImage.framework"]) {
-+            NSString *ciInc = @"-I/System/Library/Frameworks/CoreImage.framework/Versions/A/Headers";
-+            compileArgs = [compileArgs stringByAppendingFormat:@" %@", ciInc];
-+            if (cacheKeyArgs) {
-+                cacheKeyArgs = [cacheKeyArgs stringByAppendingFormat:@" %@", ciInc];
-+            }
-+        }
-         uint8_t cacheDigest[CC_SHA256_DIGEST_LENGTH] = {0};
-         BOOL metalNaming = NO;
-         NSString *cachePath = nm_v2_msl_cache_path_and_digest(cacheKeyArgs, srcUtf8, cacheDigest, &metalNaming);
-@@ -34153,7 +34218,8 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
+@@ -40205,9 +40205,11 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
+             }
+             return nil;
          }
++        const BOOL wantsCiHeader = [source containsString:@"CIKernelMetalLib.h"];
          const BOOL serviceUnavailable =
              (failure && [failure containsString:@"codegen service unavailable"]);
 -        if (!serviceUnavailable) {

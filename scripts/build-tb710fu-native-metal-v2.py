@@ -24,7 +24,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-CAIHONG_COMMIT = "cc0a82ec2bb4796e007ac712348a45fdab13546a"
+CAIHONG_COMMIT = "d6e55af82d1837190fa1b8ce22e22ba328f6c66d"
 CAIHONG_DRIVER = "drivers/PadNativeMetal"
 EXPECTED_MESA_COMMIT = "85fda3b36405bcaea8bffc64aa4f2651dc90770d"
 TRIPLE = "arm64e-apple-macos27.0"
@@ -42,19 +42,13 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0002-vfd-convert-int-vertex-attr-to-float-stage-in.patch",
     "patches/native-metal/0003-a750-use-late-z-for-fs-kill-draws.patch",
     "patches/native-metal/0004-universal-high-refresh-rate-displaylink-unlock.patch",
-    "patches/native-metal/0005-a750-route-linear-color-passes-to-sysmem.patch",
     "patches/native-metal/0006-a750-fix-fs-prefetch-ij-write-disable.patch",
-    "patches/native-metal/0007-forward-additional-compiler-arguments.patch",
     "patches/native-metal/0008-refresh-recycled-video-surfaces.patch",
     "patches/native-metal/0009-coreimage-msl-headers.patch",
     "patches/native-metal/0010-argument-encoder-buffer-binding.patch",
     "patches/native-metal/0011-weather-depth-and-arguments.patch",
     "patches/native-metal/0012-vertex-buffer-address-table.patch",
     "patches/native-metal/0013-a750-promote-fp16-near-subnormal-to-fp32.patch",
-    "patches/native-metal/0014-skip-ubwc-pool-zero-for-private-rt.patch",
-    "patches/native-metal/0015-upstream-queue-priorities-and-present.patch",
-    "patches/native-metal/0016-upstream-shorten-submit-lock.patch",
-    "patches/native-metal/0017-a750-scope-linear-fetch-order.patch",
     "patches/native-metal/0018-a750-gmem-linear-composition.patch",
     "patches/native-metal/0019-a750-reuse-viewport.patch",
 )
@@ -497,7 +491,16 @@ def build_native_metal_v2(
         src = pm4_dir / "src" / name
         obj = obj_dir / f"pm4_{src.stem}.o"
         pm4_objs.append(obj)
-        jobs.append(([tools["clang++"], *common_flags, "-std=c++20", "-Wall", "-Wextra", "-Werror", *pm4_inc, "-c", src, "-o", obj], obj))
+        jobs.append(
+            (
+                [
+                    tools["clang++"], *common_flags, "-O3", "-std=c++20",
+                    "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-missing-field-initializers",
+                    *pm4_inc, "-c", src, "-o", obj,
+                ],
+                obj,
+            )
+        )
 
     mesa_inc = [
         "-isystem", mesa_src / "include",
@@ -542,29 +545,20 @@ def build_native_metal_v2(
             )
         )
 
-    # Upstream PR #67 (1478ebd2) left `descriptor` instead of `desc` in
-    # `renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc`.
-    # Stage a clean compile-time view under `work/` if the source contains the typo.
-    mm_compile_file = mm_file
     mm_text = mm_file.read_text(encoding="utf-8")
-    for marker in ('sel_registerName("additionalCompilerArguments")', 'const BOOL videoPool =',
-                   'const BOOL wantsCiHeader =', '- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferBinding:'):
+    for marker in (
+        'sel_registerName("additionalCompilerArguments")',
+        'static void nm_v2_install_high_fps_unlock_once(void)',
+        'const BOOL videoPool =',
+        'const BOOL wantsCiHeader =',
+        '- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferBinding:',
+        '- (id<MTLArgumentEncoder>)newIndirectArgumentEncoderWithLayout:',
+    ):
         require(mm_text.count(marker) == 1, f"Expected one NativeMetal implementation of {marker}")
-    pr67_bug = (
-        '        SEL glModeSel = sel_registerName("openGLModeEnabled");\n'
-        '        if (descriptor && [descriptor respondsToSelector:glModeSel]) {\n'
-        '            enc->_passOpenGLModeEnabled = ((BOOL (*)(id, SEL))objc_msgSend)(descriptor, glModeSel);\n'
+    require(
+        mm_text.count('const BOOL skipPoolZero =') == 2,
+        "Expected skipPoolZero only in TILED_6_3 depth and LINEAR fallback pools (never UBWC_4)",
     )
-    pr67_fix = (
-        '        SEL glModeSel = sel_registerName("openGLModeEnabled");\n'
-        '        if (desc && [desc respondsToSelector:glModeSel]) {\n'
-        '            enc->_passOpenGLModeEnabled = ((BOOL (*)(id, SEL))objc_msgSend)(desc, glModeSel);\n'
-    )
-    if pr67_bug in mm_text:
-        require(mm_text.count(pr67_bug) == 1, "Unexpected multiple matches for PR #67 descriptor typo")
-        mm_compile_file = work / "NativeAdrenoMetalV2.mm"
-        mm_compile_file.write_text(mm_text.replace(pr67_bug, pr67_fix, 1), encoding="utf-8")
-        print(f"[metal] Applied compile-time PR #67 desc fix -> {mm_compile_file}", flush=True)
 
     objc_obj = obj_dir / "NativeAdrenoMetalV2.o"
     jobs.append(
@@ -579,7 +573,7 @@ def build_native_metal_v2(
                 "-I", air_dir / "include",
                 "-I", objc_dir,
                 "-x", "objective-c++",
-                "-c", mm_compile_file, "-o", objc_obj,
+                "-c", mm_file, "-o", objc_obj,
             ],
             objc_obj,
         )

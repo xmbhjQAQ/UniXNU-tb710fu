@@ -1,6 +1,6 @@
 --- a/cpp/air-to-nir/src/air_to_nir.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir.cpp
-@@ -1260,7 +1260,7 @@
+@@ -2909,7 +2909,7 @@ private:
  
      bool can_materialize_buffer_va(const PointerRef &p) const {
          if (p.kind == PtrKind::GlobalAddr) return true;
@@ -9,7 +9,7 @@
              (p.kind == PtrKind::DeviceBuffer || p.kind == PtrKind::ConstantBuffer ||
               p.kind == PtrKind::ArgumentBuffer) &&
              p.metal_index < 31u) {
-@@ -1273,7 +1273,7 @@
+@@ -2922,7 +2922,7 @@ private:
          if (p.kind == PtrKind::GlobalAddr) {
              return effective_global_va(p);
          }
@@ -20,7 +20,7 @@
              p.metal_index < 31u) {
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -28539,6 +28539,12 @@
+@@ -33310,6 +33310,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
              // whatever the arena packed next (usually the next draw's descriptors). Cover every slot the
              // shader's reflection names, bound or not, so an unbound one reads the zeroed slice instead.
              uint32_t maxSlot = reflectedMaxSlot;
@@ -30,22 +30,21 @@
 +                                  _pipeline->_vertexFunction->_usesBufferVaTable;
 +            uint64_t vertexAddresses[32] = {};
 +            if (vertexVA) maxSlot = std::max(maxSlot, (uint32_t)NM_A740_SLOT_BUF_VA_TABLE);
-             if (activeBufMask != 0u) {
-                 const uint32_t hiBuf = 31u - (uint32_t)__builtin_clz(activeBufMask);
-                 maxSlot = std::max(maxSlot, (uint32_t)NM_A740_SLOT_BUFFER_BASE + hiBuf);
-@@ -28729,6 +28735,7 @@
-                                                                       bindlessSlot, slot, (int)pst, (unsigned long long)va, (unsigned long long)sz]];
-                         return NO;
+             const BOOL gfxUseDirectBufFilter = (hasRefl && !usesArgbuf && !nm_v2_disable_bindless_skip());
+             const uint32_t packBufMaskForMax = gfxUseDirectBufFilter ? (activeBufMask & directBindlessBufMask) : activeBufMask;
+             if (packBufMaskForMax != 0u) {
+@@ -33516,6 +33522,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+                         chosenResVal = chosenTbuf->_res;
+                         va = chosenTbuf->_res.gpu_va + chosenOff;
                      }
 +                    if (vertexVA && slot < 31u) vertexAddresses[slot] = va;
-                     markWritten(NM_A740_SLOT_BUFFER_BASE + slot);
-                     if (hasChosenRes) {
-                         if (chosenBuf && chosenBuf->_physRange.byteExtent != 0ULL) {
-@@ -28737,6 +28744,19 @@
-                         pushRef(chosenResVal, slotIsWrite);
+                     const BOOL packBufSlot =
+                         !gfxUseDirectBufFilter ||
+                         (((directBindlessBufMask >> slot) & 1u) != 0u);
+@@ -33545,6 +33552,19 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                      }
                  }
-+            }
+             }
 +            if (vertexVA) {
 +                NMV2TransientBO *table = nm_v2_alloc_pooled_staging_bo(
 +                    _cmdBuf->_device, vertexAddresses, sizeof(vertexAddresses), sizeof(vertexAddresses), YES);
@@ -58,6 +57,7 @@
 +                nm_v2_cb_retain_fast(_cmdBuf, table);
 +                markWritten(NM_A740_SLOT_BUF_VA_TABLE);
 +                pushRef(table->_res, 0u);
-             }
++            }
              auto processTexSlot = [&](uint32_t t) -> BOOL {
                  __unsafe_unretained NMV2Texture *tex =
+                     (texs && texs[t]) ? texs[t] : ((fallbackTexs && fallbackTexs[t]) ? fallbackTexs[t] : nil);

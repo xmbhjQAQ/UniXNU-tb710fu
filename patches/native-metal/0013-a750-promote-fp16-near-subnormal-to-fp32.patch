@@ -1,24 +1,37 @@
 --- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-@@ -36,13 +36,13 @@
+@@ -68,22 +68,22 @@ bool legacy_v34_revision() {
  }
  
- constexpr const char *kRevisionAliasRtPre =
+ constexpr const char *kRevisionV34AliasRtPre =
 -    "air-to-nir-v34-a750r3-up67-aliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 +    "air-to-nir-v34-a750r3-up67-f16subnorm-aliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
- constexpr const char *kRevisionNoAliasRtPre =
+ constexpr const char *kRevisionV34NoAliasRtPre =
 -    "air-to-nir-v34-a750r3-up67-noaliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 +    "air-to-nir-v34-a750r3-up67-f16subnorm-noaliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
- constexpr const char *kRevisionAliasRtNoPre =
+ constexpr const char *kRevisionV34AliasRtNoPre =
 -    "air-to-nir-v34-a750r3-up67-aliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 +    "air-to-nir-v34-a750r3-up67-f16subnorm-aliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
- constexpr const char *kRevisionNoAliasRtNoPre =
+ constexpr const char *kRevisionV34NoAliasRtNoPre =
 -    "air-to-nir-v34-a750r3-up67-noaliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 +    "air-to-nir-v34-a750r3-up67-f16subnorm-noaliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
  
+ constexpr const char *kRevisionAliasRtPre =
+-    "air-to-nir-v38-a750r3-up67-aliasrt-preimm-ldga-ldgk-ubo19-earlypre+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v38-a750r3-up67-f16subnorm-aliasrt-preimm-ldga-ldgk-ubo19-earlypre+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ constexpr const char *kRevisionNoAliasRtPre =
+-    "air-to-nir-v38-a750r3-up67-noaliasrt-preimm-ldga-ldgk-ubo19-earlypre+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v38-a750r3-up67-f16subnorm-noaliasrt-preimm-ldga-ldgk-ubo19-earlypre+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ constexpr const char *kRevisionAliasRtNoPre =
+-    "air-to-nir-v38-a750r3-up67-aliasrt-nopreimm-ldga-ldgk-ubo19-earlypre+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v38-a750r3-up67-f16subnorm-aliasrt-nopreimm-ldga-ldgk-ubo19-earlypre+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ constexpr const char *kRevisionNoAliasRtNoPre =
+-    "air-to-nir-v38-a750r3-up67-noaliasrt-nopreimm-ldga-ldgk-ubo19-earlypre+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v38-a750r3-up67-f16subnorm-noaliasrt-nopreimm-ldga-ldgk-ubo19-earlypre+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ 
  char *dup_string(const std::string &s, size_t *out_len = nullptr) {
      if (s.empty()) {
-@@ -2217,6 +2217,50 @@
+@@ -2532,6 +2532,50 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
      void *ir3_handle = nullptr;
      void *ir3_safe_handle = nullptr;
  #endif

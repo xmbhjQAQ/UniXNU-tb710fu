@@ -1,6 +1,6 @@
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -5341,10 +5341,24 @@
+@@ -6181,10 +6181,24 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
              if (outRc) *outRc = NM_V2_ERR_BACKEND;
              return nil;
          }
@@ -25,7 +25,7 @@
              return activeHit;
          }
          if (idleHit) {
-@@ -5371,7 +5385,7 @@
+@@ -6211,7 +6225,7 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
              const BOOL isNonCoherent = (idleHit->_res.coherency_mode != NM_COHERENCY_OWNED_COHERENT);
              const uint32_t curSeed = isNonCoherent ? IOSurfaceGetSeed(iosurface) : 0u;
              const BOOL needCpuSync = isNonCoherent && idleHit->_res.token_id != 0 &&

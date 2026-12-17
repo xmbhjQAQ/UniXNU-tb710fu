@@ -482,7 +482,8 @@ void governorThread(void *, wait_result_t) {
     unsigned curL3 = 0;
     unsigned downL3 = 0;
 
-    uint64_t frameAbs = 0, frameEnd = 0, interactionAbs = 0, highFpsEnd = 0;
+    uint64_t frameAbs = 0, frameEnd = 0, interactionAbs = 0, highFpsEnd = 0, uiBoostEnd = 0;
+    uint64_t lastInteraction = __atomic_load_n(&gInteractionStart, __ATOMIC_ACQUIRE);
     int mode = -1;
     TbPower::SubmitWindow submitWindow = {};
     nanoseconds_to_absolutetime(static_cast<uint64_t>(gFrameMs) * 1000000ull, &frameAbs);
@@ -516,7 +517,7 @@ void governorThread(void *, wait_result_t) {
         if (mode != requested) {
             mode = requested;
             nanoseconds_to_absolutetime(policy.interactionMs * 1000000ull, &interactionAbs);
-            highFpsEnd = frameEnd = 0;
+            highFpsEnd = frameEnd = uiBoostEnd = 0;
             submitWindow.reset();
         }
         // Sample inside a 144 Hz frame during interaction. Leave static screens
@@ -524,6 +525,9 @@ void governorThread(void *, wait_result_t) {
         const bool quietPanel = deepIdle && !fastPoll && tb710fu_backlight_is_off();
         tb710fu_governor_wait(quietPanel ? 64u : (fastPoll ? 6u : policy.idleCpuMs), lastT);
         const bool screenOff = tb710fu_backlight_is_off();
+        const uint64_t curInteraction = __atomic_load_n(&gInteractionStart, __ATOMIC_ACQUIRE);
+        const bool interactionWake = !screenOff && (curInteraction > lastInteraction);
+        lastInteraction = curInteraction;
         const uint64_t t = mach_absolute_time();
         const uint64_t dt = t - lastT;
         lastT = t;
@@ -536,21 +540,22 @@ void governorThread(void *, wait_result_t) {
         // Background GPU jobs still count toward load. They should not
         // request a display FPS floor while the physical LEDs are off.
         if (screenOff) {
-            highFpsEnd = frameEnd = 0;
+            highFpsEnd = frameEnd = uiBoostEnd = 0;
             submitWindow.reset();
         }
+        uint32_t submitDelta = 0;
         if (frameAbs) {
-            uint32_t now = 0, retNow = 0, delta = 0;
+            uint32_t now = 0, retNow = 0;
             if (native_adreno_fences(&now, &retNow)) {
-                if (!screenOff) delta = now - submits;
+                if (!screenOff) submitDelta = now - submits;
                 submits = now;
-                if (delta != 0u) {
+                if (submitDelta != 0u) {
                     const uint64_t hold = mode == TbPower::Saver && frameAbs > interactionAbs
                                               ? interactionAbs : frameAbs;
                     frameEnd = t + hold;
                 }
             }
-            if (submitWindow.update(ns, delta)) {
+            if (submitWindow.update(ns, submitDelta)) {
                 // Two quick submissions or four within 250 ms (continuous UI drag,
                 // mouse/trackpad movement, scrolling, video, or 3D): hold SM8650 low-voltage
                 // efficiency-knee CPU + L3 + DDR floors so WindowServer never stalls at ~600 MHz.
@@ -572,6 +577,18 @@ void governorThread(void *, wait_result_t) {
             const unsigned d = kCpuDomain[c];
             if (b > busy[d]) busy[d] = b;
         }
+        // Instant 1st-tick P/Prime boost on UI deadline / interaction wakes
+        // (caihong v418-v423 PadCpuFreq.cpp) so WindowServer / AppKit never spend
+        // opening animation frames crawling on a cold 499 MHz core. Strictly gated
+        // on lit-screen framing + real P/Prime activity so static desktop stays cool.
+        const bool pBusyUi = (busy[1] >= 420u || busy[2] >= 420u || busy[3] >= 420u);
+        const bool pWarmUi = (busy[1] >= 240u || busy[2] >= 240u || busy[3] >= 240u);
+        if (!screenOff && framing &&
+            (((highFps || submitDelta >= 1u) && pBusyUi) ||
+             (interactionWake && (touchBoost || pWarmUi)))) {
+            uiBoostEnd = t + interactionAbs;
+        }
+        const bool uiDeadlineBoost = !screenOff && framing && (t < uiBoostEnd);
 
         uint64_t maxPBusy = 0;
         const int gpuTemp = tb710fu_a750_temp_deci_c();
@@ -611,14 +628,37 @@ void governorThread(void *, wait_result_t) {
             mhzNs[d] += static_cast<uint64_t>(l.khz[cur[d]] / 1000u) * ns;
             busyNs[d] += busy[d] * ns;
             unsigned want = l.count - 1;
-            const uint64_t topBusy = highFps ? 650u : 720u;
+            const uint64_t topBusy = (uiDeadlineBoost && d > 0) ? 620u : (highFps ? 650u : 720u);
             if (busy[d] < topBusy) {
-                const uint64_t utilMul = highFps ? 145u : 135u;
+                const uint64_t utilMul = (uiDeadlineBoost && d > 0) ? 160u : (highFps ? 145u : 135u);
                 const uint64_t need = static_cast<uint64_t>(l.khz[cur[d]]) * busy[d] * utilMul / 100000;
                 want = 0;
                 while (want + 1 < l.count && l.khz[want] < need) ++want;
             }
-            if (highFps) {
+            if (uiDeadlineBoost) {
+                uint32_t uiFloorKHz = policy.cpuFloorKHz[d];
+                if (d > 0 && busy[d] >= 420u) {
+                    // Active P/Prime cluster under 120/144 Hz UI deadline: jump to 85%
+                    // immediately (bypassing proportional cold-core ramp lag); Saver &
+                    // thermal caps below still clamp the final vote.
+                    const uint32_t activeKHz = static_cast<uint32_t>(
+                        (static_cast<uint64_t>(l.khz[l.count - 1]) * 85u) / 100u);
+                    if (uiFloorKHz < activeKHz) uiFloorKHz = activeKHz;
+                } else if (d > 0 && mode != TbPower::Saver) {
+                    // Keep sibling P/Prime clusters warm (>= 58% max) during the brief UI
+                    // boost window so migrating WindowServer/AppKit threads never hit 499 MHz.
+                    const uint32_t warmKHz = static_cast<uint32_t>(
+                        (static_cast<uint64_t>(l.khz[l.count - 1]) * 58u) / 100u);
+                    if (uiFloorKHz < warmKHz) uiFloorKHz = warmKHz;
+                } else if (d == 0 && busy[0] >= 480u) {
+                    const uint32_t eUiKHz = static_cast<uint32_t>(
+                        (static_cast<uint64_t>(l.khz[l.count - 1]) * 70u) / 100u);
+                    if (uiFloorKHz < eUiKHz) uiFloorKHz = eUiKHz;
+                }
+                while (want + 1 < l.count && l.khz[want] < uiFloorKHz) {
+                    ++want;
+                }
+            } else if (highFps) {
                 while (want + 1 < l.count && l.khz[want] < policy.cpuFloorKHz[d]) {
                     ++want;
                 }
@@ -718,6 +758,10 @@ void governorThread(void *, wait_result_t) {
                 } else if (!framing && !sustained) {
                     wantL3 = ceilL3;
                 }
+                if (uiDeadlineBoost && maxPBusy >= 400u && gpuTemp < 880 && mode != TbPower::Saver) {
+                    const unsigned uiL3 = (gL3Levels.count - 1) * 70u / 100u;
+                    if (wantL3 < uiL3) wantL3 = uiL3;
+                }
                 if (gpuTemp >= 900) {
                     const unsigned thermL3 = (gL3Levels.count - 1) * 90u / 100u;
                     if (wantL3 > thermL3) wantL3 = thermL3;
@@ -783,6 +827,9 @@ void governorThread(void *, wait_result_t) {
                     const unsigned floorDdr = mode == TbPower::Performance ? 6u :
                                               (maxPBusy >= 120u ? kTopCeilDdr : 4u);
                     if (wantDdr < floorDdr) wantDdr = floorDdr;
+                }
+                if (uiDeadlineBoost && maxPBusy >= 400u && gpuTemp < 880 && wantDdr < kTopCeilDdr) {
+                    wantDdr = kTopCeilDdr;
                 }
                 if (mode == TbPower::Saver && wantDdr > 6u) wantDdr = 6u;
                 if (gpuTemp >= 910 && wantDdr > 8u) {

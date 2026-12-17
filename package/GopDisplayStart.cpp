@@ -38,6 +38,7 @@
 #include "OriginalLegacyFramebufferABI.h"
 
 extern kmod_info_t g_kernel_kmod_info;
+extern "C" void tb710fu_panel_register_sysctl(void);
 
 /* pl50: macOS WindowServer reaches the panel through an IODisplay object that
  * NativeLegacyDisplay attaches to the framebuffer. Its attach routine allocates
@@ -758,6 +759,7 @@ extern "C" void native_tb710fu_gop_display_start(void)
     bool started = display->start(provider);
     printf("TB710FU GopDisplay: start -> %d\n", started ? 1 : 0);
     if (started) {
+        tb710fu_panel_register_sysctl();
         printf("TB710FU GopDisplay: registerService\n");
         display->registerService();
         printf("TB710FU GopDisplay: registered\n");

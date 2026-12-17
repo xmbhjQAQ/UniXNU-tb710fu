@@ -1,0 +1,104 @@
+Subject: [TB710FU] Enable WindowServer RT offload and dynamic 60/120/144 Hz CA pacing
+
+Origin-Commit: breezeczz/UniXNU-caihong@d6e55af82d1837190fa1b8ce22e22ba328f6c66d
+
+TB710FU carries `tb710fu-gop=1` in boot-args and runs near DarwinBoot's 1020-byte
+boot-args ceiling, leaving `ca-triple-buffer=1` and `ca-free-wakeup=1` unset by
+default. Without those hooks WindowServer never installs `finishExternalUpdate`
+(`gNmWsFinishHooked`), keeping mid-frame CB planning/submission inline on Thread 0
+instead of offloading to `_rtSubmitExecutor`, and CoreAnimation cannot use
+triple-buffered latency or early wakeup pacing.
+
+In addition, `nm_v2_ca_panel_hz()` previously queried only `hw.opd2404_panel_hz`
+and fell back to `grid` whenever live panel Hz differed from boot `vsync=120`.
+Query `kern.tb710fu_panel_hz` first, auto-enable both pacing hooks on TB710FU
+(preserving `ca-triple-buffer=0` / `ca-free-wakeup=0` and `/tmp/nm_disable_*`
+runtime opt-outs), and dynamically adapt `effRefresh` across 60/120/144 Hz.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2385,7 +2385,10 @@
+         gNmCaPanelSampleNs.compare_exchange_strong(stamp, nowNs, std::memory_order_relaxed)) {
+         uint32_t active = 0;
+         size_t sz = sizeof(active);
+-        if (sysctlbyname("hw.opd2404_panel_hz", &active, &sz, nullptr, 0) == 0 && active >= 30 && active <= 144)
++        const bool gotPanelHz =
++            (sysctlbyname("kern.tb710fu_panel_hz", &active, &sz, nullptr, 0) == 0) ||
++            ((sz = sizeof(active)), sysctlbyname("hw.opd2404_panel_hz", &active, &sz, nullptr, 0) == 0);
++        if (gotPanelHz && active >= 30 && active <= 240)
+             gNmCaPanelHz.store(active, std::memory_order_relaxed);
+     }
+     return gNmCaPanelHz.load(std::memory_order_relaxed);
+@@ -2418,8 +2421,16 @@
+     const char *prog = getprogname();
+     if (!prog || strcmp(prog, "WindowServer") != 0) return;
+ 
+-    // 1. ca-triple-buffer=1 -> CA_FORCE_TRIPLE_BUFFERED_LATENCY
+-    if (nm_v2_bootarg_set("ca-triple-buffer=1")) {
++    const bool isTb710fu = nm_v2_bootarg_set("tb710fu-gop=1");
++    const bool wantTripleBuffer =
++        nm_v2_bootarg_set("ca-triple-buffer=1") ||
++        (isTb710fu && !nm_v2_bootarg_set("ca-triple-buffer=0"));
++    const bool wantFreeWakeup =
++        nm_v2_bootarg_set("ca-free-wakeup=1") ||
++        (isTb710fu && !nm_v2_bootarg_set("ca-free-wakeup=0"));
++
++    // 1. ca-triple-buffer=1 (default on TB710FU unless ca-triple-buffer=0) -> CA_FORCE_TRIPLE_BUFFERED_LATENCY
++    if (wantTripleBuffer) {
+         auto setOption = reinterpret_cast<void (*)(unsigned, bool)>(dlsym(RTLD_DEFAULT, "CASetDebugOption"));
+         auto optionName = reinterpret_cast<const char *(*)(unsigned)>(dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName"));
+         unsigned index = ~0u;
+@@ -2443,8 +2454,9 @@
+                ok ? "set" : "not found", index);
+     }
+ 
+-    // 2. ca-free-wakeup=1 -> CAWindowServerDisplay nextWakeupTime / beginExternalUpdate hook
+-    if (nm_v2_bootarg_set("ca-free-wakeup=1")) {
++    // 2. ca-free-wakeup=1 (default on TB710FU unless ca-free-wakeup=0) ->
++    //    CAWindowServerDisplay nextWakeupTime / beginExternalUpdate / finishExternalUpdate hook
++    if (wantFreeWakeup) {
+         char args[2048] = {};
+         size_t sz = sizeof(args) - 1;
+         unsigned hz = 120u;
+@@ -2452,6 +2464,15 @@
+             if (const char *at = nm_v2_bootarg_token(args, "vsync=")) {
+                 const int val = atoi(at + 6);
+                 if (val >= 30 && val <= 240) hz = (unsigned)val;
++            }
++        }
++        if (isTb710fu) {
++            uint32_t liveHz = 0;
++            size_t hzSz = sizeof(liveHz);
++            if (sysctlbyname("kern.tb710fu_panel_hz", &liveHz, &hzSz, nullptr, 0) == 0 &&
++                liveHz >= 30u && liveHz <= 240u) {
++                hz = liveHz;
++                gNmCaPanelHz.store(liveHz, std::memory_order_relaxed);
+             }
+         }
+         const double refresh = 1.0 / (double)hz;
+@@ -2505,17 +2526,20 @@
+             gNmCaLastAskNs.store(nowNs, std::memory_order_relaxed);
+             nm_v2_ca_refresh_live_toggles(nowNs);
+             if (gNmCaFreeWakeupDisabled.load(std::memory_order_relaxed)) return grid;
+-            // The early-wakeup phase is calibrated only for the boot
+-            // timing. Follow CA's hardware grid on a live mode change.
++            // On TB710FU, follow live 60/120/144 Hz mode switches via
++            // kern.tb710fu_panel_hz instead of disabling free-wakeup pacing.
+             const uint32_t panelHz = nm_v2_ca_panel_hz(nowNs);
+-            if (panelHz && panelHz != hz) return grid;
++            if (panelHz && !isTb710fu && panelHz != hz) return grid;
++            const double effRefresh = (isTb710fu && panelHz >= 30u && panelHz <= 240u)
++                ? (1.0 / (double)panelHz)
++                : refresh;
+             const uint64_t beganNs = gNmCaUpdateBeganNs.load(std::memory_order_relaxed);
+             if (grid <= 0.0 || !beganNs) return grid;
+             const double now = (double)nowNs * 1e-9;
+             const double start = (double)beganNs * 1e-9;
+             if (now - start > 1.0) return grid;
+-            const double due = start + refresh - 0.0005;
+-            const double ahead = start + 1.25 * refresh + 0.001;
++            const double due = start + effRefresh - 0.0005;
++            const double ahead = start + 1.25 * effRefresh + 0.001;
+             if (now < due) return due < grid ? due : grid;
+             return now > ahead ? now : ahead;
+         }));

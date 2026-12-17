@@ -359,6 +359,19 @@ def main() -> None:
         '    if(status)return poison();\n',
     })
 
+    # Write-combined / non-cacheable IOSurfaces (`ownerUncached()`) are mapped
+    # NC-OS (`writeback=0, shareability=2`) on the producer RW path (line 368).
+    # Upstream's RO import expression omitted `!entry->memory.ownerUncached()`,
+    # causing WindowServer (and RO previous-frame reads) to map those same WC
+    # physical pages WB-IS (`writeback=1, shareability=3`), snooping stale
+    # 64-byte CPU/LLCC lines and manifesting as 16x1 px horizontal snow stripes
+    # in Terminal.app and during window resize. Match `padGpuSnoopsReadImport`
+    # (`UniXNU-caihong`) by excluding `ownerUncached()` from WB-IS RO snooping.
+    gen_user_client = make_compile_view(out, adreno / 'NativeAdrenoUserClient.cpp', {
+        '    const bool coherent=(entry->memory.imported() && native_adreno_io_coherent && !(permissions&2u)) || (!entry->memory.imported() && ownedCoherent());\n':
+        '    const bool coherent=(entry->memory.imported() && native_adreno_io_coherent && !(permissions&2u) && !entry->memory.ownerUncached()) || (!entry->memory.imported() && ownedCoherent());\n',
+    })
+
     cpp_sources = [
         adreno / 'NativeAdrenoSha256.cpp',
         adreno / 'NativeAdrenoCpInit.cpp',
@@ -373,7 +386,7 @@ def main() -> None:
         gen_gpu_ctx,
         adreno / 'NativeAdrenoVm.cpp',
         gen_submit,
-        adreno / 'NativeAdrenoUserClient.cpp',
+        gen_user_client,
         gen_publish,
         adreno / 'NativeAdrenoTimer.cpp',
         pkg / 'Tb710fuA750Driver.cpp',

@@ -51,6 +51,7 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0013-a750-promote-fp16-near-subnormal-to-fp32.patch",
     "patches/native-metal/0018-a750-gmem-linear-composition.patch",
     "patches/native-metal/0019-a750-reuse-viewport.patch",
+    "patches/native-metal/0020-tb710fu-ws-144hz-offload-and-pacing.patch",
 )
 
 DEVICE_MESA_COMPILER_PATCHES = (

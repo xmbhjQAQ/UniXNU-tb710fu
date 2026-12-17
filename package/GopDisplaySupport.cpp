@@ -37,6 +37,7 @@ extern "C" unsigned int pmap_cache_attributes(ppnum_t pn);
 #include <libkern/c++/OSSet.h>
 #include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
+#include <sys/sysctl.h>
 #include <ptrauth.h>
 #include "GopDisplayTraits.h"
 #include "Tb710fuInput/Tb710fuInput.h"
@@ -1681,6 +1682,30 @@ extern "C" bool native_legacy_vblank_active(void)
 extern "C" unsigned native_legacy_vblank_hz(void)
 {
     return __atomic_load_n(&gScanoutNominalHz, __ATOMIC_RELAXED);
+}
+
+static struct sysctl_oid gPanelHzOid;
+static bool gPanelHzRegistered = false;
+
+static int panelHzRead(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+    int hz = static_cast<int>(native_legacy_vblank_hz());
+    return sysctl_handle_int(oid, &hz, 0, req);
+}
+
+extern "C" void tb710fu_panel_register_sysctl(void)
+{
+    if (__atomic_exchange_n(&gPanelHzRegistered, true, __ATOMIC_ACQ_REL)) return;
+    auto &oid = gPanelHzOid;
+    oid.oid_parent = &sysctl__kern_children;
+    oid.oid_number = OID_AUTO;
+    oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    oid.oid_name = "tb710fu_panel_hz";
+    oid.oid_handler = panelHzRead;
+    oid.oid_fmt = "I";
+    oid.oid_descr = "TB710FU active panel nominal refresh rate (Hz)";
+    oid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&oid);
 }
 
 extern "C" uint64_t native_legacy_vblank_edge(void)

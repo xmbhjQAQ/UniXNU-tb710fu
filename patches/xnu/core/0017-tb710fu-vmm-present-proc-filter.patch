@@ -1,10 +1,12 @@
-Scope kern.hv_vmm_present per process with boot-arg vmm-hide.
+Scope kern.hv_vmm_present per process with boot-arg vmm-hide / vmm-show.
 
 AMFI reads /defaults/vmm-present directly from the device tree, whereas userspace
 daemons read kern.hv_vmm_present through sysctl_vmm_present(). Allowing vmm-hide
-to return 0 for named daemons (matched against the 32-byte proc_best_name) lets
-adid, fairplayd, fairplaydeviceidentityd and akd take the physical FairPlayIOKit
-and Anisette paths without disturbing AMFI, watchdogd or WindowServer.
+to return 0 for named daemons or all userspace processes (`vmm-hide=*` / `all`),
+with optional opt-out exceptions via `vmm-show=<comma-list>` (e.g. `watchdogd`),
+lets CoreBrightness, Bluetooth, WindowServer, FairPlay and any other userspace
+client take physical paths without disturbing kernel AMFI or exhausting the
+1020-byte boot-args buffer.
 
 Origin-Commit: UniXNU/UniXNU@cf924b27564552009be84df4b24212650d0c2408
 Upstream-Ref: UniXNU/UniXNU@cf924b27564552009be84df4b24212650d0c2408
@@ -25,7 +27,7 @@ index fb0b67c..aeae540 100644
  #include <stdbool.h>
  
  /* Translate hypercall error code to syscall error code */
-@@ -132,6 +134,31 @@ sysctl_get_bootsessionuuid(__unused struct sysctl_oid *oidp,
+@@ -132,6 +134,64 @@ sysctl_get_bootsessionuuid(__unused struct sysctl_oid *oidp,
  	return SYSCTL_OUT(req, &uuid, sizeof(uuid));
  }
  
@@ -33,7 +35,7 @@ index fb0b67c..aeae540 100644
 +volatile uint32_t native_vmm_hide_hits = 0;
 +
 +static bool
-+native_vmm_present_hidden_in_list(const char *list, const char *pname)
++native_vmm_present_in_list(const char *list, const char *pname, bool allow_wild)
 +{
 +	if (list == NULL || pname == NULL || pname[0] == '\0' ||
 +	    list[0] == '\0' || strcmp(list, "0") == 0 || strcmp(list, "none") == 0) {
@@ -43,6 +45,10 @@ index fb0b67c..aeae540 100644
 +	for (const char *item = list; *item != '\0';) {
 +		const char *comma = strchr(item, ',');
 +		size_t len = comma != NULL ? (size_t)(comma - item) : strlen(item);
++		if (allow_wild &&
++		    ((len == 1 && item[0] == '*') || (len == 3 && strncmp(item, "all", 3) == 0))) {
++			return true;
++		}
 +		if (len == plen && strncmp(item, pname, len) == 0) {
 +			return true;
 +		}
@@ -54,43 +60,62 @@ index fb0b67c..aeae540 100644
 +	return false;
 +}
 +
++static const char *
++native_vmm_boot_arg_cached(const char *name, char *storage, int storage_len,
++    int *state_ptr, char *fallback, int fallback_len)
++{
++	if (storage_len <= 0 || fallback_len <= 0) {
++		return NULL;
++	}
++	int state = __atomic_load_n(state_ptr, __ATOMIC_ACQUIRE);
++	if (state < 2) {
++		int expected = 0;
++		if (__atomic_compare_exchange_n(state_ptr, &expected, 1, false,
++		    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++			bool has_arg = PE_parse_boot_arg_str(name, storage, storage_len);
++			storage[storage_len - 1] = '\0';
++			state = has_arg ? 3 : 2;
++			__atomic_store_n(state_ptr, state, __ATOMIC_RELEASE);
++		} else if (expected < 2) {
++			if (PE_parse_boot_arg_str(name, fallback, fallback_len)) {
++				fallback[fallback_len - 1] = '\0';
++				return fallback;
++			}
++			return NULL;
++		} else {
++			state = expected;
++		}
++	}
++	return state == 3 ? storage : NULL;
++}
++
  static int
  sysctl_vmm_present(__unused struct sysctl_oid *oidp,
      __unused void *arg1, __unused int arg2, struct sysctl_req *req)
-@@ -147,6 +174,38 @@ sysctl_vmm_present(__unused struct sysctl_oid *oidp,
+@@ -147,6 +207,28 @@ sysctl_vmm_present(__unused struct sysctl_oid *oidp,
  #endif
  
  	vmm_present = !!vmm_present;
 +	if (vmm_present != 0 && req != NULL && req->p != NULL) {
 +		static char vmm_hide[256];
 +		static int vmm_hide_state; /* 0 unread, 1 reading, 2 absent, 3 present */
-+		int state = __atomic_load_n(&vmm_hide_state, __ATOMIC_ACQUIRE);
-+		const char *active_list = NULL;
++		static char vmm_show[256];
++		static int vmm_show_state; /* 0 unread, 1 reading, 2 absent, 3 present */
 +		char fallback[256];
-+		if (state < 2) {
-+			int expected = 0;
-+			if (__atomic_compare_exchange_n(&vmm_hide_state, &expected, 1, false,
-+			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-+				bool has_arg = PE_parse_boot_arg_str("vmm-hide", vmm_hide, sizeof(vmm_hide));
-+				vmm_hide[sizeof(vmm_hide) - 1] = '\0';
-+				state = has_arg ? 3 : 2;
-+				__atomic_store_n(&vmm_hide_state, state, __ATOMIC_RELEASE);
-+			} else if (expected < 2) {
-+				if (PE_parse_boot_arg_str("vmm-hide", fallback, sizeof(fallback))) {
-+					fallback[sizeof(fallback) - 1] = '\0';
-+					active_list = fallback;
-+				}
-+			} else {
-+				state = expected;
++		const char *pname = proc_best_name(req->p);
++		const char *hide_list = native_vmm_boot_arg_cached("vmm-hide",
++		    vmm_hide, (int)sizeof(vmm_hide), &vmm_hide_state,
++		    fallback, (int)sizeof(fallback));
++		if (hide_list != NULL &&
++		    native_vmm_present_in_list(hide_list, pname, true)) {
++			const char *show_list = native_vmm_boot_arg_cached("vmm-show",
++			    vmm_show, (int)sizeof(vmm_show), &vmm_show_state,
++			    fallback, (int)sizeof(fallback));
++			if (show_list == NULL ||
++			    !native_vmm_present_in_list(show_list, pname, false)) {
++				vmm_present = 0;
++				__atomic_fetch_add(&native_vmm_hide_hits, 1, __ATOMIC_RELAXED);
 +			}
-+		}
-+		if (state == 3) {
-+			active_list = vmm_hide;
-+		}
-+		if (active_list != NULL &&
-+		    native_vmm_present_hidden_in_list(active_list, proc_best_name(req->p))) {
-+			vmm_present = 0;
-+			__atomic_fetch_add(&native_vmm_hide_hits, 1, __ATOMIC_RELAXED);
 +		}
 +	}
  	return SYSCTL_OUT(req, &vmm_present, sizeof(vmm_present));

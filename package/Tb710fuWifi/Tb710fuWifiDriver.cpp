@@ -1530,7 +1530,7 @@ int sendCtrlRequest(unsigned op)
 {
     const uint64_t sess = __atomic_load_n(&gCtrlSession, __ATOMIC_ACQUIRE);
     if (!sess) return NW_CONTROL_NOT_READY;
-    uint8_t buf[NW_CONTROL_HEADER_SIZE + 256];
+    uint8_t buf[NW_CONTROL_HEADER_SIZE + 320];
     struct nw_control_builder b = {};
     const uint32_t seq = __atomic_fetch_add(&gCtrlSeq, 1u, __ATOMIC_RELAXED);
     const uint64_t gen = (op == NW_CONTROL_INFO) ? 0ull : __atomic_load_n(&gCtrlGen, __ATOMIC_ACQUIRE);
@@ -1538,12 +1538,12 @@ int sendCtrlRequest(unsigned op)
         return NW_CONTROL_INVALID;
     }
     if (op == NW_CONTROL_SCAN) {
-        /* 1 wildcard SSID (33-byte record: len=0) + 22 standard 2.4/5 GHz channels (matching
-         * driver_sheng.c:135-138, staying well under ath12k's single-WMI-scan channel cap). */
+        /* 1 wildcard SSID (33-byte record: len=0) + 26 standard 2.4/5 GHz channels (including
+         * 2.4 GHz ch 12/13 and 5 GHz UNII-2 5260..5320, staying well under ath12k's WMI cap). */
         uint8_t wildcard[33] = {};
         static const uint32_t freqs[] = {
             2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
-            5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825
+            5180, 5200, 5220, 5240, 5260, 5280, 5300, 5320, 5745, 5765, 5785, 5805, 5825
         };
         if (nw_control_put(&b, NW_CONTROL_ATTR_SCAN_SSIDS, wildcard, sizeof(wildcard)) ||
             nw_control_put(&b, NW_CONTROL_ATTR_SCAN_FREQUENCIES, freqs, sizeof(freqs))) {

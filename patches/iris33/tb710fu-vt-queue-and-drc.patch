@@ -1,0 +1,159 @@
+Subject: [TB710FU] Iris33 2 MiB VtParavirt queue with drain wakeup and Dynamic Resolution Change
+
+Origin-Commit: breezeczz/UniXNU-caihong@d6e55af8 (patches/iris33/caihong-codec-fixes.patch)
+
+- Enlarge VtParavirt IOSharedDataQueue from 256 KiB to 2 MiB and add sleep-wakeup
+  retry on queue full (woken by guest selector 4) so large 3K/4K IDR frames are
+  not dropped during playback/encoding.
+- Handle Dynamic Resolution Change (EventSourceChange while captureStreaming is
+  active) by tearing down and re-creating CAPTURE buffers cleanly.
+- Guard dfin drain on captureStreaming and skip unused 128 KiB contiguous sg list
+  allocations in setUpDirect.
+
+--- a/kernel/VtParavirt.cpp
++++ b/kernel/VtParavirt.cpp
+@@ -52,7 +52,7 @@
+ namespace {
+ constexpr uint32_t FirstSendBytes = 0x4000;       // the framework's first request
+ constexpr uint64_t MaxSendBytes = 64ull << 20;    // a message's limit (a compressed frame and its attachments)
+-constexpr uint32_t QueueBytes = 256 * 1024;       // the host's messages waiting for the guest
++constexpr uint32_t QueueBytes = 2 * 1024 * 1024;  // the host's messages waiting for the guest (handles large 4K/3K IDR frames)
+ constexpr uint32_t HeaderBytes = 48;              // the 'vtpv' atom
+ constexpr uint32_t MaxSurfaces = 5;
+ constexpr unsigned LogEntries = 32, CaptureEntries = 32, CaptureBytes = 8192;
+@@ -131,6 +131,7 @@
+     IOMemoryMap *queueMap;
+     uint64_t capacity;
+     IOLock *sendLock;     // the queue has one producer at a time: the guest's thread and the host's workers both send
++    bool closing;
+     void *host;
+     static bool sendToGuest(void *transport, const uint8_t *bytes, uint32_t size);
+ 
+@@ -150,6 +151,7 @@
+ bool AppleVideoToolboxParavirtualizationUserClient::initWithTask(task_t task, void *token, UInt32 type, OSDictionary *properties) {
+     if (type != 0 || !super::initWithTask(task, token, type, properties)) return false;
+     owner = task;
++    closing = false;
+     lock = IOLockAlloc();
+     sendLock = IOLockAlloc();
+     return lock && sendLock;
+@@ -164,14 +166,26 @@
+ 
+ IOReturn AppleVideoToolboxParavirtualizationUserClient::clientClose() {
+     vt_paravirt_closes = vt_paravirt_closes + 1;
+-    void *closing = host;
++    if (sendLock) {
++        IOLockLock(sendLock);
++        closing = true;
++        IOLockWakeup(sendLock, &queue, false);
++        IOLockUnlock(sendLock);
++    }
++    void *closingHost = host;
+     host = nullptr;
+-    vt_host_client_close(closing);
++    vt_host_client_close(closingHost);
+     if (!isInactive()) terminate();
+     return kIOReturnSuccess;
+ }
+ 
+ void AppleVideoToolboxParavirtualizationUserClient::free() {
++    if (sendLock) {
++        IOLockLock(sendLock);
++        closing = true;
++        IOLockWakeup(sendLock, &queue, false);
++        IOLockUnlock(sendLock);
++    }
+     if (host) { vt_host_client_close(host); host = nullptr; }
+     OSSafeReleaseNULL(sendMap);
+     OSSafeReleaseNULL(send);
+@@ -253,7 +267,16 @@
+     auto *self = static_cast<AppleVideoToolboxParavirtualizationUserClient *>(transport);
+     captureMessage(bytes, size, 1);
+     IOLockLock(self->sendLock);
+-    const bool sent = self->queue && self->queue->enqueue(const_cast<uint8_t *>(bytes), size);
++    bool sent = false;
++    for (unsigned attempt = 0; attempt < 250 && !self->closing && self->queue; ++attempt) {
++        if (self->queue->enqueue(const_cast<uint8_t *>(bytes), size)) {
++            sent = true;
++            break;
++        }
++        uint64_t deadline = 0;
++        clock_interval_to_deadline(2, kMillisecondScale, &deadline);
++        IOLockSleepDeadline(self->sendLock, &self->queue, deadline, THREAD_UNINT);
++    }
+     IOLockUnlock(self->sendLock);
+     if (sent) vt_paravirt_sent = vt_paravirt_sent + 1;
+     else vt_paravirt_dropped = vt_paravirt_dropped + 1;
+@@ -263,6 +286,15 @@
+ IOReturn AppleVideoToolboxParavirtualizationUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
+                                                                        IOExternalMethodDispatch *, OSObject *, void *) {
+     if (selector < 8) vt_paravirt_selectors[selector] = vt_paravirt_selectors[selector] + 1;
++    if (selector == 4) {
++        // Guest finished draining IOSharedDataQueue: wake any blocked producer without taking `lock`.
++        if (sendLock) {
++            IOLockLock(sendLock);
++            IOLockWakeup(sendLock, &queue, false);
++            IOLockUnlock(sendLock);
++        }
++        return kIOReturnSuccess;
++    }
+     IOReturn result = kIOReturnUnsupported;
+     IOLockLock(lock);
+     switch (selector) {
+--- a/kernel/VtHost.cpp
++++ b/kernel/VtHost.cpp
+@@ -557,7 +557,7 @@
+ IOBufferMemoryDescriptor *gSgLists[MaxSgLists];
+ bool gSgBusy[MaxSgLists];
+ 
+-IOBufferMemoryDescriptor *takeSgList() {
++[[maybe_unused]] IOBufferMemoryDescriptor *takeSgList() {
+     IOLockLock(gSgLock);
+     IOBufferMemoryDescriptor *list = nullptr;
+     for (unsigned i = 0; i < MaxSgLists && !list; ++i) {
+@@ -830,13 +830,8 @@
+         if (r || !b.plane.length) { failed(10, r ? r : -1); return false; }
+         Mapped &m = s->capture[i];
+         m.length = b.plane.length;
+-        // A list for any surface of this length (every page apart), kept across sessions.
+-        if (!m.sg && m.length / 4096 + 2 <= SgListBytes / sizeof(SgEntry)) {
+-            m.sg = takeSgList();
+-            m.sharedSg = m.sg != nullptr;
+-            m.sgCapacity = m.sg ? SgListBytes : 0;
+-            if (!m.sg) failed(83, int32_t(i));
+-        }
++        // scatter() is a no-op because iris_media_qbuf maps IOMemoryDescriptor directly;
++        // no 128 KiB contiguous gSgLists allocation is needed.
+         if (!takeSurface(s, i)) {
+             if (i == 0) return false;
+             giveSurfacesBack(s);
+@@ -1330,8 +1325,8 @@
+ 
+ void answerFinish(Session *s) {
+     if (!s->finishWanted) return;
+-    // Every given frame fed and some still inside the codec: drain it (once per dfin).
+-    if (s->pendingFrames && !s->draining && s->inputHead == s->inputTail && mach_absolute_time() < s->finishDeadline) {
++    // Every given frame fed and some still inside the codec: drain it (once per dfin) only when CAPTURE is streaming.
++    if (s->pendingFrames && !s->draining && s->captureStreaming && s->inputHead == s->inputTail && mach_absolute_time() < s->finishDeadline) {
+         s->draining = true;
+         IOLockUnlock(s->lock);
+         const int r = decoderCommand(s, DecCmdStop);
+@@ -1512,7 +1507,17 @@
+         const bool thin = e.type == TypeCaptureMplane && thinAerial(s);
+         IOLockUnlock(s->lock);
+         if (e.kind == MediaEvtEvent && e.type == EventSourceChange) {
+-            if (!s->captureStreaming) setUpCapture(s);
++            if (s->captureStreaming) {
++                // Dynamic Resolution Change (DRC): tear down old CAPTURE queue & buffers, then re-query G_FMT & STREAMON.
++                uint32_t type = TypeCaptureMplane;
++                (void)ioctl(s, IocStreamoff, &type, 4, 0);
++                if (s->direct) giveSurfacesBack(s);
++                for (unsigned i = 0; i < s->captureCount; ++i) unmapBuffer(s, s->capture[i]);
++                s->captureStreaming = false;
++                s->captureCount = 0;
++                s->direct = false;
++            }
++            setUpCapture(s);
+         } else if (e.kind == MediaEvtDqbuf && e.type == TypeOutputMplane && e.index < OutputBuffers) {
+             IOLockLock(s->lock);
+             s->output[e.index].queued = false;

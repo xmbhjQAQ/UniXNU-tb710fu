@@ -1,0 +1,61 @@
+From: TB710FU clean board
+Subject: [PATCH] Disable background tailspind ktrace/kperf PET on DEVELOPMENT kernel
+
+Origin-Commit: breezeczz/UniXNU-caihong@d6e55af8 (patches/xnu/opd2404-ktrace-bg-policy.patch)
+
+Disable background tailspind ktrace (100 MB kdebug + 10 ms full-system kperf
+PET sampling) on TB710FU DEVELOPMENT kernels unless opted in via
+tb710fu-ktrace-bg=1. Foreground ktrace, Instruments, sample, and spindump
+remain unaffected, and tailspind receives a clean status without spinning.
+
+--- a/bsd/kern/kern_ktrace.c
++++ b/bsd/kern/kern_ktrace.c
+@@ -69,6 +69,19 @@
+ #include <kperf/kperf.h>
+ 
+ #include <kern/host.h>
++#include <pexpert/pexpert.h>
++
++static int
++tb710fu_ktrace_bg_allowed(void)
++{
++	static int cached = -1;
++	if (cached < 0) {
++		unsigned enabled = 0;
++		PE_parse_boot_argn("tb710fu-ktrace-bg", &enabled, sizeof(enabled));
++		cached = (enabled != 0) ? 1 : 0;
++	}
++	return cached;
++}
+ 
+ #define KTRACE_ALLOW_ENTITLEMENT "com.apple.private.ktrace-allow"
+ 
+@@ -247,6 +260,13 @@
+ {
+ 	assert(ktrace_state != KTRACE_STATE_BG);
+ 
++	if (!tb710fu_ktrace_bg_allowed()) {
++		should_notify_on_init = false;
++		ktrace_release_ownership();
++		ktrace_state = KTRACE_STATE_OFF;
++		return;
++	}
++
+ 	os_log(OS_LOG_DEFAULT, "ktrace: promoting background tool");
+ 
+ 	/*
+@@ -416,6 +436,14 @@
+ 
+ 	if ((err = priv_check_cred(kauth_cred_get(), PRIV_KTRACE_BACKGROUND, 0))) {
+ 		return err;
++	}
++
++	if (!tb710fu_ktrace_bg_allowed()) {
++		should_notify_on_init = false;
++		proc_t p = current_proc();
++		ktrace_bg_unique_id = proc_uniqueid(p);
++		ktrace_bg_pid = proc_pid(p);
++		return 0;
+ 	}
+ 
+ 	/*

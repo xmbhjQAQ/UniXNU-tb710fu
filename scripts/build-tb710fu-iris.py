@@ -156,7 +156,7 @@ def main():
         shutil.rmtree(stage)
     for sub in ('include', 'src', 'kernel', 'shim'):
         shutil.copytree(PACKAGE / 'qcom-iris' / sub, stage / sub)
-    for patch_name in ('caihong-hfi-queues.patch', 'caihong-vpu33.patch'):
+    for patch_name in ('caihong-hfi-queues.patch', 'caihong-vpu33.patch', 'tb710fu-vt-queue-and-drc.patch'):
         subprocess.run(
             ['patch', '--batch', '--fuzz=0', '-p1', '-i', str(PATCHES / patch_name)],
             cwd=stage,

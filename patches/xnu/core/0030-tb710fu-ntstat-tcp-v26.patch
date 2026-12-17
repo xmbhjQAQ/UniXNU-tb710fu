@@ -1,0 +1,17 @@
+Match macOS 27.3 (26C5035r / Darwin 26) nstat_tcp_descriptor layout (360 bytes,
+making nstat_msg_src_details_tcp 848 bytes instead of xnu-12377's 832 bytes).
+
+Disassembly of 26C5035r nstat_tcp_copy_descriptor confirms 16 bytes inserted
+between fuuid (offset 308) and persona_id (moved from 324 to 340), leaving all
+preceding fields identical and shifting persona_id..reserved by +16 bytes.
+
+--- a/bsd/net/ntstat.h
++++ b/bsd/net/ntstat.h
+@@ -501,6 +501,7 @@ typedef struct nstat_tcp_descriptor {
+ 	uuid_t          euuid;
+ 	uuid_t          vuuid;
+ 	uuid_t          fuuid;
++	uuid_t          reserved_v26_uuid;
+ 	uid_t           persona_id;
+ 	uid_t           uid;
+ 	union {

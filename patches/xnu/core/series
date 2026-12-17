@@ -24,3 +24,7 @@
 0024-tb710fu-root-data-space.patch
 0025-tb710fu-platform-sleep.patch
 0026-tb710fu-necp-allow-local-network.patch
+0027-tb710fu-ktrace-bg-policy.patch
+0028-tb710fu-ccidx-cache-info.patch
+0029-tb710fu-sched-clutch-tg.patch
+0030-tb710fu-ntstat-tcp-v26.patch

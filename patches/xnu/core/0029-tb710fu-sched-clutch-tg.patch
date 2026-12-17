@@ -1,0 +1,403 @@
+From: TB710FU clean board
+Subject: [PATCH] Fix sched_clutch 0/0 ageout trap and isolate connectivity/audio TGs
+
+Origin-Commit: breezeczz/UniXNU-caihong@d6e55af8 (patches/xnu/opd2404-sched-clutch-tg.patch)
+
+Fix sched_clutch pending ageout 0/0 zero-blocked trap and isolate latency-sensitive
+wireless/network/audio daemons from tg_system without altering struct task or
+struct image_params ABI (preserving prelinked binary kext layouts).
+
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -1964,26 +1964,87 @@
+ }
+ 
+ /*
+- * sched_clutch_bucket_group_cpu_pending_adjust()
+- *
+- * Routine to calculate the adjusted CPU usage value based on the pending intervals. The calculation is done
+- * such that one "pending interval" provides one point improvement in interactivity score.
+- */
+-static inline uint64_t
+-sched_clutch_bucket_group_cpu_pending_adjust(
+-	uint64_t cpu_used,
+-	uint64_t cpu_blocked,
+-	uint8_t pending_intervals)
+-{
+-	uint64_t cpu_used_adjusted = 0;
+-	if (cpu_blocked < cpu_used) {
+-		cpu_used_adjusted = (sched_clutch_bucket_group_interactive_pri * cpu_blocked * cpu_used);
+-		cpu_used_adjusted = cpu_used_adjusted / ((sched_clutch_bucket_group_interactive_pri * cpu_blocked) + (cpu_used * pending_intervals));
++ * TB710FU telemetry for sched_clutch pending ageout zero-blocked fix:
++ * [0] total pending_intervals > 0 adjust calls
++ * [1] zero-blocked (cpu_blocked == 0 && cpu_used > 0) calls rescued from 0/0 trap
++ * [2] non-zero-blocked adjust calls
++ */
++uint64_t tb710fu_clutch_ageout_stats[3];
++
++static inline uint8_t
++tb710fu_sched_clutch_score(uint64_t cpu_used, uint64_t cpu_blocked,
++    uint8_t interactive_pri, uint8_t fallback_score)
++{
++	if (cpu_blocked == 0 && cpu_used == 0) {
++		return fallback_score;
++	}
++	if (interactive_pri == 0) {
++		return 0;
++	}
++	uint64_t limit = UINT64_MAX / interactive_pri;
++	while (cpu_used > limit || cpu_blocked > limit) {
++		cpu_used >>= 1;
++		cpu_blocked >>= 1;
++	}
++	if (cpu_blocked > cpu_used) {
++		return (uint8_t)(interactive_pri + (((uint64_t)interactive_pri * (cpu_blocked - cpu_used)) / cpu_blocked));
++	}
++	return (uint8_t)(((uint64_t)interactive_pri * cpu_blocked) / cpu_used);
++}
++
++static inline void
++tb710fu_sched_clutch_pending_adjust(uint64_t *cpu_used, uint64_t *cpu_blocked,
++    uint8_t pending_intervals, uint8_t interactive_pri,
++    uint8_t fallback_score, uint64_t min_window)
++{
++	if (pending_intervals == 0 || interactive_pri == 0) {
++		return;
++	}
++	uint64_t used = *cpu_used;
++	uint64_t blocked = *cpu_blocked;
++	uint32_t max_score = (uint32_t)interactive_pri * 2u;
++	uint32_t cur = tb710fu_sched_clutch_score(used, blocked, interactive_pri, fallback_score);
++	if (cur > max_score) {
++		cur = max_score;
++	}
++	uint32_t target = cur + (uint32_t)pending_intervals;
++	if (target > max_score) {
++		target = max_score;
++	}
++	uint64_t total = used + blocked;
++	if (total < used) {
++		total = UINT64_MAX;
++	}
++	if (total < min_window) {
++		total = min_window;
++	}
++	uint64_t max_total = UINT64_MAX / interactive_pri;
++	if (total > max_total) {
++		total = max_total;
++	}
++	if (total == 0) {
++		return;
++	}
++	uint64_t m = interactive_pri;
++	if (target <= m) {
++		uint64_t denom = m + target;
++		uint64_t q = total / denom;
++		uint64_t r = total % denom;
++		uint64_t new_blocked = q * target + (r * target + denom - 1u) / denom;
++		if (new_blocked > total) {
++			new_blocked = total;
++		}
++		*cpu_blocked = new_blocked;
++		*cpu_used = total - new_blocked;
+ 	} else {
+-		uint64_t adjust_factor = (cpu_blocked * pending_intervals) / sched_clutch_bucket_group_interactive_pri;
+-		cpu_used_adjusted = (adjust_factor > cpu_used) ? 0 : (cpu_used - adjust_factor);
+-	}
+-	return cpu_used_adjusted;
++		uint64_t rem = max_score - target;
++		uint64_t denom = m + rem;
++		uint64_t q = total / denom;
++		uint64_t r = total % denom;
++		uint64_t new_used = q * rem + (r * rem) / denom;
++		*cpu_used = new_used;
++		*cpu_blocked = total - new_used;
++	}
+ }
+ 
+ /*
+@@ -2003,6 +2064,10 @@
+ {
+ 	sched_clutch_bucket_cpu_data_t old_cpu_data = {};
+ 	sched_clutch_bucket_cpu_data_t new_cpu_data = {};
++	const uint8_t old_score = (uint8_t)clutch_bucket_group->scbg_interactivity_data.scct_count;
++	const uint64_t min_window = sched_clutch_bucket_group_adjust_threshold / SCHED_CLUTCH_BUCKET_GROUP_ADJUST_RATIO;
++	bool had_zero_blocked = false;
++	bool had_nonzero_blocked = false;
+ 	os_atomic_rmw_loop(&clutch_bucket_group->scbg_cpu_data.scbcd_cpu_data_packed, old_cpu_data.scbcd_cpu_data_packed, new_cpu_data.scbcd_cpu_data_packed, relaxed, {
+ 		clutch_cpu_data_t cpu_used = old_cpu_data.cpu_data.scbcd_cpu_used;
+ 		clutch_cpu_data_t cpu_blocked = old_cpu_data.cpu_data.scbcd_cpu_blocked;
+@@ -2016,11 +2081,26 @@
+ 		        cpu_used = cpu_used / SCHED_CLUTCH_BUCKET_GROUP_ADJUST_RATIO;
+ 		        cpu_blocked = cpu_blocked / SCHED_CLUTCH_BUCKET_GROUP_ADJUST_RATIO;
+ 		}
++		had_zero_blocked = (pending_intervals > 0 && cpu_blocked == 0 && cpu_used > 0);
++		had_nonzero_blocked = (pending_intervals > 0 && cpu_blocked > 0);
+ 		/* Use the shift passed in to ageout the CPU usage */
+-		cpu_used = (clutch_cpu_data_t)sched_clutch_bucket_group_cpu_pending_adjust(cpu_used, cpu_blocked, pending_intervals);
++		uint64_t used64 = cpu_used;
++		uint64_t blocked64 = cpu_blocked;
++		tb710fu_sched_clutch_pending_adjust(&used64, &blocked64, pending_intervals,
++		    sched_clutch_bucket_group_interactive_pri, old_score, min_window);
++		cpu_used = (clutch_cpu_data_t)used64;
++		cpu_blocked = (clutch_cpu_data_t)blocked64;
+ 		new_cpu_data.cpu_data.scbcd_cpu_used = cpu_used;
+ 		new_cpu_data.cpu_data.scbcd_cpu_blocked = cpu_blocked;
+ 	});
++	if (pending_intervals > 0) {
++		__atomic_fetch_add(&tb710fu_clutch_ageout_stats[0], 1, __ATOMIC_RELAXED);
++		if (had_zero_blocked) {
++			__atomic_fetch_add(&tb710fu_clutch_ageout_stats[1], 1, __ATOMIC_RELAXED);
++		} else if (had_nonzero_blocked) {
++			__atomic_fetch_add(&tb710fu_clutch_ageout_stats[2], 1, __ATOMIC_RELAXED);
++		}
++	}
+ }
+ 
+ /*
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -2172,6 +2172,10 @@
+ #if CONFIG_COALITIONS
+ 	task_release_coalitions(task);
+ #endif /* CONFIG_COALITIONS */
++#if CONFIG_THREAD_GROUPS
++	extern void tb710fu_task_release_isolated_thread_group(task_t task);
++	tb710fu_task_release_isolated_thread_group(task);
++#endif /* CONFIG_THREAD_GROUPS */
+ 
+ 	bzero(task->coalition, sizeof(task->coalition));
+ 
+--- a/osfmk/kern/coalition.c
++++ b/osfmk/kern/coalition.c
+@@ -1725,6 +1725,13 @@
+ struct thread_group *
+ task_coalition_get_thread_group(task_t task)
+ {
++#if CONFIG_THREAD_GROUPS
++	extern struct thread_group *tb710fu_task_get_isolated_thread_group(task_t task);
++	struct thread_group *isolated_tg = tb710fu_task_get_isolated_thread_group(task);
++	if (isolated_tg != NULL) {
++		return isolated_tg;
++	}
++#endif /* CONFIG_THREAD_GROUPS */
+ 	coalition_t coal = task->coalition[COALITION_TYPE_JETSAM];
+ 	/* return system thread group for non-jetsam coalitions */
+ 	if (coal == COALITION_NULL) {
+--- a/osfmk/kern/thread_group.c
++++ b/osfmk/kern/thread_group.c
+@@ -879,6 +879,151 @@
+ }
+ #endif
+ 
++#define TB710FU_MAX_ISOLATED_TGS 32
++
++static struct {
++	task_t task;
++	struct thread_group *tg;
++} tb710fu_isolated_tgs[TB710FU_MAX_ISOLATED_TGS];
++static uint32_t tb710fu_isolated_tg_active;
++static uint32_t tb710fu_isolated_tg_spin;
++
++uint64_t tb710fu_conn_tg_count;
++char tb710fu_conn_tg_names[256];
++static uint32_t tb710fu_conn_tg_names_len;
++
++struct thread_group *
++tb710fu_task_get_isolated_thread_group(task_t task)
++{
++	if (task == TASK_NULL || __atomic_load_n(&tb710fu_isolated_tg_active, __ATOMIC_ACQUIRE) == 0) {
++		return NULL;
++	}
++	for (uint32_t i = 0; i < TB710FU_MAX_ISOLATED_TGS; i++) {
++		if (__atomic_load_n(&tb710fu_isolated_tgs[i].task, __ATOMIC_ACQUIRE) == task) {
++			struct thread_group *tg = __atomic_load_n(&tb710fu_isolated_tgs[i].tg, __ATOMIC_ACQUIRE);
++			if (tg != NULL && __atomic_load_n(&tb710fu_isolated_tgs[i].task, __ATOMIC_ACQUIRE) == task) {
++				return tg;
++			}
++		}
++	}
++	return NULL;
++}
++
++void
++tb710fu_task_release_isolated_thread_group(task_t task)
++{
++	if (task == TASK_NULL || __atomic_load_n(&tb710fu_isolated_tg_active, __ATOMIC_ACQUIRE) == 0) {
++		return;
++	}
++	struct thread_group *to_release = NULL;
++	spl_t s = splsched();
++	while (__atomic_exchange_n(&tb710fu_isolated_tg_spin, 1u, __ATOMIC_ACQUIRE) != 0) {
++		__builtin_arm_yield();
++	}
++	for (uint32_t i = 0; i < TB710FU_MAX_ISOLATED_TGS; i++) {
++		if (tb710fu_isolated_tgs[i].task == task) {
++			to_release = tb710fu_isolated_tgs[i].tg;
++			__atomic_store_n(&tb710fu_isolated_tgs[i].task, TASK_NULL, __ATOMIC_RELEASE);
++			__atomic_store_n(&tb710fu_isolated_tgs[i].tg, NULL, __ATOMIC_RELEASE);
++			__atomic_sub_fetch(&tb710fu_isolated_tg_active, 1u, __ATOMIC_RELEASE);
++			break;
++		}
++	}
++	__atomic_store_n(&tb710fu_isolated_tg_spin, 0u, __ATOMIC_RELEASE);
++	splx(s);
++	if (to_release != NULL) {
++		thread_group_release(to_release);
++	}
++}
++
++void
++tb710fu_task_isolate_thread_group(task_t task, const char *name)
++{
++	if (task == TASK_NULL || name == NULL) {
++		return;
++	}
++	struct thread_group *existing = tb710fu_task_get_isolated_thread_group(task);
++	if (existing != NULL) {
++		thread_group_set_name(existing, name);
++		return;
++	}
++	struct thread_group *tg = thread_group_create_and_retain(
++	    THREAD_GROUP_FLAGS_DEFAULT | THREAD_GROUP_FLAGS_STRICT_TIMERS);
++	if (tg == NULL) {
++		return;
++	}
++	thread_group_set_name(tg, name);
++
++	bool installed = false;
++	task_lock(task);
++	spl_t s = splsched();
++	while (__atomic_exchange_n(&tb710fu_isolated_tg_spin, 1u, __ATOMIC_ACQUIRE) != 0) {
++		__builtin_arm_yield();
++	}
++	for (uint32_t i = 0; i < TB710FU_MAX_ISOLATED_TGS; i++) {
++		if (tb710fu_isolated_tgs[i].task == task) {
++			goto already_set;
++		}
++	}
++	for (uint32_t i = 0; i < TB710FU_MAX_ISOLATED_TGS; i++) {
++		if (tb710fu_isolated_tgs[i].task == TASK_NULL) {
++			__atomic_store_n(&tb710fu_isolated_tgs[i].tg, tg, __ATOMIC_RELEASE);
++			__atomic_store_n(&tb710fu_isolated_tgs[i].task, task, __ATOMIC_RELEASE);
++			__atomic_add_fetch(&tb710fu_isolated_tg_active, 1u, __ATOMIC_RELEASE);
++			installed = true;
++			break;
++		}
++	}
++already_set:
++	__atomic_store_n(&tb710fu_isolated_tg_spin, 0u, __ATOMIC_RELEASE);
++	splx(s);
++	if (!installed) {
++		task_unlock(task);
++		thread_group_release(tg);
++		return;
++	}
++
++	thread_t thread;
++	queue_iterate(&task->threads, thread, thread_t, task_threads) {
++		spl_t ts = splsched();
++		thread_lock(thread);
++		struct thread_group *old_tg = thread->thread_group;
++		struct thread_group *resolved_tg = NULL;
++		if (thread_compute_resolved_thread_group(thread, &resolved_tg)) {
++			if ((thread->state & (TH_RUN | TH_IDLE)) != TH_RUN) {
++				thread->thread_group = resolved_tg;
++				thread_mark_thread_group_hierarchy_resolved(thread);
++			} else if (thread == current_thread()) {
++				thread_set_resolved_thread_group(thread, old_tg, resolved_tg, true);
++			} else if (thread_run_queue_remove(thread)) {
++				thread_set_resolved_thread_group(thread, old_tg, resolved_tg, false);
++				thread_run_queue_reinsert(thread, SCHED_TAILQ);
++			} else {
++#if CONFIG_PREADOPT_TG
++				thread_set_reevaluate_tg_hierarchy_locked(thread);
++#else
++				thread->thread_group = resolved_tg;
++#endif
++			}
++		}
++		thread_unlock(thread);
++		splx(ts);
++	}
++	task_unlock(task);
++
++	__atomic_fetch_add(&tb710fu_conn_tg_count, 1, __ATOMIC_RELAXED);
++	const size_t nlen = strlen(name);
++	uint32_t pos = __atomic_load_n(&tb710fu_conn_tg_names_len, __ATOMIC_RELAXED);
++	if (pos + nlen + 2 < sizeof(tb710fu_conn_tg_names)) {
++		uint32_t next = pos + (uint32_t)nlen + (pos ? 1u : 0u);
++		if (__atomic_compare_exchange_n(&tb710fu_conn_tg_names_len, &pos, next, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
++			if (pos) tb710fu_conn_tg_names[pos++] = ',';
++			memcpy(tb710fu_conn_tg_names + pos, name, nlen);
++			tb710fu_conn_tg_names[pos + nlen] = '\0';
++		}
++	}
++}
++
+ #if CONFIG_PREADOPT_TG
+ /*
+  * The thread being passed can be the current thread and it can also be another
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -474,6 +474,32 @@
+  */
+ #define EXECUTABLE_KEY "executable_path="
+ 
++extern void tb710fu_task_isolate_thread_group(task_t task, const char *name);
++
++static const char *
++tb710fu_connectivity_tg_exec_name(const char *path)
++{
++	if (path == NULL) {
++		return NULL;
++	}
++	const char *base = path;
++	for (const char *p = path; *p != '\0'; p++) {
++		if (*p == '/') {
++			base = p + 1;
++		}
++	}
++	static const char *const kNames[] = {
++		"airportd", "wifid", "bluetoothd", "sharingd",
++		"wifip2pd", "mDNSResponder", "configd", "coreaudiod",
++	};
++	for (size_t i = 0; i < sizeof(kNames) / sizeof(kNames[0]); i++) {
++		if (strcmp(base, kNames[i]) == 0) {
++			return kNames[i];
++		}
++	}
++	return NULL;
++}
++
+ /*
+  * exec_save_path
+  *
+@@ -5477,6 +5502,13 @@
+ 		    psa->psa_darwin_role, &port_actions);
+ 	}
+ 
++	if (error == 0 && imgp->ip_new_thread != THREAD_NULL) {
++		const char *conn_tg = tb710fu_connectivity_tg_exec_name(p->p_name);
++		if (conn_tg != NULL) {
++			tb710fu_task_isolate_thread_group(get_threadtask(imgp->ip_new_thread), conn_tg);
++		}
++	}
++
+ 	/* Transfer the turnstile watchport boost to new task if in exec */
+ 	if (error == 0 && !spawn_no_exec) {
+ 		task_transfer_turnstile_watchports(old_task, new_task, imgp->ip_new_thread);
+@@ -6332,6 +6364,13 @@
+ 			task_clear_return_wait(get_threadtask(imgp->ip_new_thread), TCRW_CLEAR_INITIAL_WAIT);
+ 		}
+ 
++		if (!error && imgp->ip_new_thread != THREAD_NULL) {
++			const char *conn_tg = tb710fu_connectivity_tg_exec_name(p->p_name);
++			if (conn_tg != NULL) {
++				tb710fu_task_isolate_thread_group(get_threadtask(imgp->ip_new_thread), conn_tg);
++			}
++		}
++
+ 		/* Transfer the watchport boost to new task */
+ 		if (!error) {
+ 			task_transfer_turnstile_watchports(old_task,

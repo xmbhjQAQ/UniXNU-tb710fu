@@ -1,0 +1,268 @@
+name: TB710FU Controls App Bundle
+on:
+  workflow_dispatch:
+  push:
+    branches: [tb710fu-12gb-full]
+    paths:
+      - '.github/workflows/build-tb710fu-controls.yml'
+      - 'tools/tb710fu-controls/**'
+
+permissions:
+  contents: read
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+
+jobs:
+  build-controls:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Compile TB710FUControls.app, autorotate, and power-mode
+        run: |
+          set -euo pipefail
+          SRC_DIR="$PWD/tools/tb710fu-controls"
+          SDK="$(xcrun --show-sdk-path)"
+          TOOLCHAIN="${DEVELOPER_DIR}/Toolchains/XcodeDefault.xctoolchain"
+          if [ ! -d "$TOOLCHAIN" ]; then
+            TOOLCHAIN="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain"
+          fi
+          echo "SDK=$SDK"
+          echo "TOOLCHAIN=$TOOLCHAIN"
+          xcodebuild -version
+
+          PKG="/tmp/tb710fu-controls-pkg"
+          APP="$PKG/TB710FUControls.app"
+          APPEX="$APP/Contents/PlugIns/TB710FUControlsWidget.appex"
+          META="/tmp/tb710fu-meta"
+          rm -rf "$PKG" "$META"
+          mkdir -p "$PKG/bin" "$PKG/etc" "$META"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          mkdir -p "$APPEX/Contents/MacOS" "$APPEX/Contents/Resources"
+
+          echo "[1/5] Compiling tb710fu-autorotate..."
+          clang -O2 -fobjc-arc -target arm64-apple-macosx26.0 -isysroot "$SDK" \
+            -framework Foundation -framework CoreGraphics \
+            "$SRC_DIR/autorotate.m" -o "$PKG/bin/tb710fu-autorotate"
+          chmod 755 "$PKG/bin/tb710fu-autorotate"
+          codesign --force --sign - "$PKG/bin/tb710fu-autorotate"
+
+          echo "[2/5] Compiling tb710fu-power-mode..."
+          clang -Wall -Wextra -Werror -O2 -fblocks -target arm64-apple-macosx26.0 -isysroot "$SDK" \
+            -framework IOKit -framework CoreFoundation \
+            "$SRC_DIR/power-mode.c" -o "$PKG/bin/tb710fu-power-mode"
+          chmod 755 "$PKG/bin/tb710fu-power-mode"
+          codesign --force --sign - "$PKG/bin/tb710fu-power-mode"
+          cp "$SRC_DIR/com.tb710fu.power-mode.plist" "$PKG/etc/com.tb710fu.power-mode.plist"
+          plutil -lint "$PKG/etc/com.tb710fu.power-mode.plist"
+
+          echo "[3/5] Compiling TB710FUControls.app + WidgetKit extension..."
+          swiftc -O -parse-as-library -target arm64-apple-macosx26.0 -sdk "$SDK" \
+            "$SRC_DIR/HostApp.swift" \
+            -o "$APP/Contents/MacOS/TB710FUControls"
+
+          cat << EOF > "$META/ofm.json"
+          {
+            "$SRC_DIR/ControlsWidget.swift": {
+              "object": "$META/ControlsWidget.o",
+              "const-values": "$META/ControlsWidget.swiftconstvalues"
+            }
+          }
+          EOF
+
+          echo '["AppIntent","SetValueIntent","ControlConfigurationIntent","AppEntity","AppEnum","TransientAppEntity","AppShortcutsProvider","ControlWidget"]' > "$META/protos.json"
+
+          swiftc -O -c -parse-as-library -target arm64-apple-macosx26.0 -sdk "$SDK" \
+            -module-name TB710FUControlsWidget \
+            -emit-const-values \
+            -Xfrontend -const-gather-protocols-file -Xfrontend "$META/protos.json" \
+            -output-file-map "$META/ofm.json" \
+            "$SRC_DIR/ControlsWidget.swift"
+
+          swiftc -O -target arm64-apple-macosx26.0 -sdk "$SDK" \
+            -Xlinker -e -Xlinker _NSExtensionMain \
+            -framework WidgetKit -framework AppIntents -framework SwiftUI -framework Foundation \
+            "$META/ControlsWidget.o" \
+            -o "$APPEX/Contents/MacOS/TB710FUControlsWidget"
+
+          echo "[4/5] Extracting AppIntents metadata..."
+          echo "$SRC_DIR/ControlsWidget.swift" > "$META/sources.txt"
+          echo "$META/ControlsWidget.swiftconstvalues" > "$META/constvals.txt"
+          xcrun appintentsmetadataprocessor \
+            --output "$APPEX/Contents/Resources" \
+            --toolchain-dir "$TOOLCHAIN" \
+            --module-name TB710FUControlsWidget \
+            --sdk-root "$SDK" \
+            --xcode-version 2600 \
+            --platform-family macOS \
+            --deployment-target 26.0 \
+            --target-triple arm64-apple-macosx26.0 \
+            --source-file-list "$META/sources.txt" \
+            --swift-const-vals-list "$META/constvals.txt" \
+            --force --no-app-shortcuts-localization
+
+          test -d "$APPEX/Contents/Resources/Metadata.appintents"
+
+          cat << 'EOF' > "$APP/Contents/Info.plist"
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+            <key>CFBundleDisplayName</key><string>TB710FU 控制项</string>
+            <key>CFBundleExecutable</key><string>TB710FUControls</string>
+            <key>CFBundleIdentifier</key><string>com.tb710fu.controls</string>
+            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+            <key>CFBundleName</key><string>TB710FUControls</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>1.0</string>
+            <key>CFBundleSupportedPlatforms</key><array><string>MacOSX</string></array>
+            <key>CFBundleVersion</key><string>5</string>
+            <key>LSMinimumSystemVersion</key><string>26.0</string>
+            <key>LSUIElement</key><true/>
+            <key>NSPrincipalClass</key><string>NSApplication</string>
+          </dict>
+          </plist>
+          EOF
+
+          cat << 'EOF' > "$APPEX/Contents/Info.plist"
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+            <key>CFBundleDisplayName</key><string>TB710FU 控制中心</string>
+            <key>CFBundleExecutable</key><string>TB710FUControlsWidget</string>
+            <key>CFBundleIdentifier</key><string>com.tb710fu.controls.widget</string>
+            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+            <key>CFBundleName</key><string>TB710FUControlsWidget</string>
+            <key>CFBundlePackageType</key><string>XPC!</string>
+            <key>CFBundleShortVersionString</key><string>1.0</string>
+            <key>CFBundleSupportedPlatforms</key><array><string>MacOSX</string></array>
+            <key>CFBundleVersion</key><string>5</string>
+            <key>LSMinimumSystemVersion</key><string>26.0</string>
+            <key>NSExtension</key>
+            <dict>
+              <key>NSExtensionPointIdentifier</key><string>com.apple.widgetkit-extension</string>
+            </dict>
+          </dict>
+          </plist>
+          EOF
+
+          cat << 'EOF' > "$PKG/etc/tb710fu-widget.entitlements"
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>com.apple.security.app-sandbox</key><true/>
+            <key>com.apple.security.temporary-exception.files.absolute-path.read-write</key>
+            <array>
+              <string>/Users/Shared/tb710fu_controls/</string>
+            </array>
+          </dict>
+          </plist>
+          EOF
+
+          codesign --force --sign - --entitlements "$PKG/etc/tb710fu-widget.entitlements" "$APPEX"
+          codesign --force --sign - --entitlements "$PKG/etc/tb710fu-widget.entitlements" "$APP"
+
+          cat << 'INSTALL_EOF' > "$PKG/install-prebuilt.sh"
+          #!/bin/bash
+          set -euo pipefail
+          PKG_DIR="$(cd "$(dirname "$0")" && pwd)"
+          PW="${TB710FU_SUDO_PW:-123456}"
+          APP="/Applications/TB710FUControls.app"
+          APPEX="$APP/Contents/PlugIns/TB710FUControlsWidget.appex"
+
+          echo "[1/5] Installing binaries into /usr/local/bin..."
+          echo "$PW" | sudo -S mkdir -p /usr/local/bin
+          echo "$PW" | sudo -S install -o root -g wheel -m 755 "$PKG_DIR/bin/tb710fu-autorotate" /usr/local/bin/tb710fu-autorotate
+          echo "$PW" | sudo -S install -o root -g wheel -m 755 "$PKG_DIR/bin/tb710fu-power-mode" /usr/local/bin/tb710fu-power-mode
+
+          echo "[2/5] Installing /Applications/TB710FUControls.app..."
+          pkill -x TB710FUControls 2>/dev/null || true
+          echo "$PW" | sudo -S rm -rf "$APP"
+          echo "$PW" | sudo -S cp -R "$PKG_DIR/TB710FUControls.app" "$APP"
+          echo "$PW" | sudo -S codesign --force --sign - --entitlements "$PKG_DIR/etc/tb710fu-widget.entitlements" "$APPEX"
+          echo "$PW" | sudo -S codesign --force --sign - --entitlements "$PKG_DIR/etc/tb710fu-widget.entitlements" "$APP"
+
+          echo "[3/5] Initializing /Users/Shared/tb710fu_controls..."
+          mkdir -p "$HOME/Library/LaunchAgents" /Users/Shared/tb710fu_controls
+          chmod 777 /Users/Shared/tb710fu_controls
+          [ -f /Users/Shared/tb710fu_controls/autorotate ] || echo 0 > /Users/Shared/tb710fu_controls/autorotate
+          [ -f /Users/Shared/tb710fu_controls/torch ] || echo 0 > /Users/Shared/tb710fu_controls/torch
+          [ -f /Users/Shared/tb710fu_controls/dtw ] || echo 1 > /Users/Shared/tb710fu_controls/dtw
+          [ -f /Users/Shared/tb710fu_controls/pen ] || echo 1 > /Users/Shared/tb710fu_controls/pen
+          [ -f /Users/Shared/tb710fu_controls/autobrightness ] || echo 1 > /Users/Shared/tb710fu_controls/autobrightness
+          chmod 666 /Users/Shared/tb710fu_controls/* 2>/dev/null || true
+
+          echo "[4/5] Installing LaunchAgents & LaunchDaemon..."
+          cat << 'PLIST1' > "$HOME/Library/LaunchAgents/com.tb710fu.autorotate.plist"
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>Label</key><string>com.tb710fu.autorotate</string>
+            <key>ProgramArguments</key>
+            <array><string>/usr/local/bin/tb710fu-autorotate</string></array>
+            <key>RunAtLoad</key><true/>
+            <key>KeepAlive</key><true/>
+            <key>LimitLoadToSessionType</key><string>Aqua</string>
+          </dict>
+          </plist>
+          PLIST1
+
+          cat << 'PLIST2' > "$HOME/Library/LaunchAgents/com.tb710fu.controls.app.plist"
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>Label</key><string>com.tb710fu.controls.app</string>
+            <key>ProgramArguments</key>
+            <array><string>/Applications/TB710FUControls.app/Contents/MacOS/TB710FUControls</string></array>
+            <key>RunAtLoad</key><true/>
+            <key>KeepAlive</key><false/>
+            <key>LimitLoadToSessionType</key><string>Aqua</string>
+          </dict>
+          </plist>
+          PLIST2
+
+          launchctl bootout "gui/$(id -u)/com.tb710fu.autorotate" 2>/dev/null || true
+          launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.tb710fu.autorotate.plist"
+          launchctl bootout "gui/$(id -u)/com.tb710fu.controls.app" 2>/dev/null || true
+          launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.tb710fu.controls.app.plist"
+
+          echo "$PW" | sudo -S install -o root -g wheel -m 644 "$PKG_DIR/etc/com.tb710fu.power-mode.plist" /Library/LaunchDaemons/com.tb710fu.power-mode.plist
+          if sysctl -n kern.tb710fu_power_mode >/dev/null 2>&1; then
+            echo "$PW" | sudo -S launchctl bootout system/com.tb710fu.power-mode 2>/dev/null || true
+            echo "$PW" | sudo -S launchctl bootstrap system /Library/LaunchDaemons/com.tb710fu.power-mode.plist
+          fi
+
+          echo "[5/5] Registering WidgetKit extension..."
+          /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP"
+          pluginkit -a "$APPEX"
+          pluginkit -e use -i com.tb710fu.controls.widget || true
+          sleep 2
+          pluginkit -m -v -i com.tb710fu.controls.widget || true
+          ps aux | grep -E 'TB710FUControls|tb710fu-autorotate|tb710fu-power-mode' | grep -v grep || true
+          echo "TB710FU_CONTROLS_INSTALL_OK"
+          INSTALL_EOF
+          chmod 755 "$PKG/install-prebuilt.sh"
+
+          echo "[5/5] Packing tb710fu-controls.tar.gz..."
+          mkdir -p out
+          tar -czf out/tb710fu-controls.tar.gz -C /tmp tb710fu-controls-pkg
+          ls -lh out/tb710fu-controls.tar.gz
+          shasum -a 256 out/tb710fu-controls.tar.gz
+
+      - name: Upload TB710FUControls tarball
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tb710fu-controls-${{ github.run_id }}
+          path: out/tb710fu-controls.tar.gz
+          retention-days: 7

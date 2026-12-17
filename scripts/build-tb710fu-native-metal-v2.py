@@ -55,6 +55,7 @@ DEVICE_NATIVE_METAL_PATCHES = (
 
 DEVICE_MESA_COMPILER_PATCHES = (
     "patches/mesa/opd2404-a7xx-ir3-quirks.patch",
+    "patches/mesa/a7xx-ir3-icache-unroll-and-tight-sy.patch",
 )
 
 # Strictly compiler-only Mesa static archives (zero Vulkan ICD / zero Turnip).
@@ -194,12 +195,30 @@ def prepare_mesa_compiler_archives(framework: Path, mesa_src: Path, mesa_build: 
     commit = mesa_pin["commit"]
     require(commit == EXPECTED_MESA_COMMIT, f"Unexpected Mesa pin {commit} != {EXPECTED_MESA_COMMIT}")
 
-    # Check if all 11 arm64e archives + mesa_src are already cached and valid.
+    device_root = Path(__file__).resolve().parents[1]
+    patch_paths = [framework / rel for rel in MESA_COMPILER_PATCHES] + [
+        device_root / rel for rel in DEVICE_MESA_COMPILER_PATCHES
+    ]
+    for patch_path in patch_paths:
+        require(patch_path.is_file(), f"Missing Mesa compiler patch: {patch_path}")
+
+    # Check if all 11 arm64e archives + mesa_src are already cached, valid, and have all patches applied.
     archives_ready = mesa_src.is_dir() and all((mesa_build / rel).is_file() for rel in MESA_COMPILER_ARCHIVES)
     if archives_ready:
         try:
             head = capture(["git", "-C", mesa_src, "rev-parse", "HEAD"])
-            if head == commit and all("arm64e" in capture([tools["lipo"], "-info", mesa_build / rel]) for rel in MESA_COMPILER_ARCHIVES):
+            patches_applied = all(
+                subprocess.run(
+                    ["git", "-C", str(mesa_src), "apply", "--reverse", "--check", str(p)],
+                    capture_output=True,
+                ).returncode == 0
+                for p in patch_paths
+            )
+            if (
+                head == commit
+                and patches_applied
+                and all("arm64e" in capture([tools["lipo"], "-info", mesa_build / rel]) for rel in MESA_COMPILER_ARCHIVES)
+            ):
                 print(f"[mesa] Reusing cached arm64e Mesa compiler archives ({commit[:12]})", flush=True)
                 return
         except Exception:
@@ -256,14 +275,9 @@ def prepare_mesa_compiler_archives(framework: Path, mesa_src: Path, mesa_build: 
         run(["git", "-C", mesa_src, "read-tree", "-mu", "HEAD"])
         run(["git", "-C", mesa_src, "reset", "--quiet", "--hard", commit])
 
-    # Apply ONLY the 4 official pure-compiler patches plus the A7xx IR3 silicon errata patch
+    # Apply ONLY the 4 official pure-compiler patches plus the A7xx IR3 compiler patches
     # (zero Turnip/Vulkan patches).
-    device_root = Path(__file__).resolve().parents[1]
-    patch_paths = [framework / rel for rel in MESA_COMPILER_PATCHES] + [
-        device_root / rel for rel in DEVICE_MESA_COMPILER_PATCHES
-    ]
     for patch_path in patch_paths:
-        require(patch_path.is_file(), f"Missing Mesa compiler patch: {patch_path}")
         already = subprocess.run(
             ["git", "-C", str(mesa_src), "apply", "--reverse", "--check", str(patch_path)],
             capture_output=True,

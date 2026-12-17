@@ -1,0 +1,162 @@
+diff --git a/src/freedreno/ir3/ir3.h b/src/freedreno/ir3/ir3.h
+index 8d6170f..c32eeff 100644
+--- a/src/freedreno/ir3/ir3.h
++++ b/src/freedreno/ir3/ir3.h
+@@ -2287,6 +2287,13 @@ bool ir3_imm_const_to_preamble(struct ir3 *ir, struct ir3_shader_variant *so);
+ /* scheduling: */
+ bool ir3_sched_add_deps(struct ir3 *ir);
+ int ir3_sched(struct ir3 *ir);
++#ifdef __cplusplus
++extern "C" {
++#endif
++void ir3_sched_set_tight_sy_cap(int cap);
++#ifdef __cplusplus
++}
++#endif
+ 
+ struct ir3_context;
+ bool ir3_postsched(struct ir3 *ir, struct ir3_shader_variant *v);
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+index c7430bd..f42a90b 100644
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -286,6 +286,99 @@ ir3_lower_bit_size(const nir_instr *instr, UNUSED void *data)
+       this_progress;                                                           \
+    })
+ 
++static uint32_t
++ir3_nir_count_real_instrs(nir_function_impl *impl)
++{
++   uint32_t count = 0;
++   nir_foreach_block (block, impl) {
++      nir_foreach_instr (instr, block) {
++         switch (instr->type) {
++         case nir_instr_type_load_const:
++         case nir_instr_type_deref:
++         case nir_instr_type_phi:
++         case nir_instr_type_undef:
++         case nir_instr_type_jump:
++            break;
++         default:
++            count++;
++            break;
++         }
++      }
++   }
++   return count;
++}
++
++static bool
++ir3_nir_cap_loops_in_list(struct exec_list *cf_list, uint32_t shader_instrs)
++{
++   /* Adreno A7xx SP L0 instruction cache is 127 x 128 B (~2032 64-bit IR3
++    * instructions). Cap loop unrolling when it would push the shader past the
++    * icache budget while still permitting small and indirect-temp loops.
++    */
++   const uint64_t icache_instr_budget = 2048;
++   const uint64_t force_unroll_budget = 4096;
++   bool progress = false;
++
++   foreach_list_typed (nir_cf_node, cf_node, node, cf_list) {
++      switch (cf_node->type) {
++      case nir_cf_node_block:
++         break;
++      case nir_cf_node_if: {
++         nir_if *nif = nir_cf_node_as_if(cf_node);
++         progress |= ir3_nir_cap_loops_in_list(&nif->then_list, shader_instrs);
++         progress |= ir3_nir_cap_loops_in_list(&nif->else_list, shader_instrs);
++         break;
++      }
++      case nir_cf_node_loop: {
++         nir_loop *loop = nir_cf_node_as_loop(cf_node);
++         progress |= ir3_nir_cap_loops_in_list(&loop->body, shader_instrs);
++         if (nir_loop_has_continue_construct(loop)) {
++            progress |=
++               ir3_nir_cap_loops_in_list(&loop->continue_list, shader_instrs);
++         }
++         if (loop->control != nir_loop_control_none || !loop->info)
++            break;
++
++         const nir_loop_info *li = loop->info;
++         unsigned trip_count =
++            li->max_trip_count ? li->max_trip_count : li->guessed_trip_count;
++         if (trip_count <= 1u)
++            break;
++
++         uint64_t added = (uint64_t)li->instr_cost * (uint64_t)(trip_count - 1u);
++         uint64_t budget = li->force_unroll ? force_unroll_budget : icache_instr_budget;
++         if ((uint64_t)shader_instrs + added > budget) {
++            loop->control = nir_loop_control_dont_unroll;
++            progress = true;
++         }
++         break;
++      }
++      default:
++         break;
++      }
++   }
++   return progress;
++}
++
++bool
++ir3_nir_cap_icache_loop_unroll(nir_shader *s)
++{
++   if (!s || !s->options)
++      return false;
++
++   bool progress = false;
++   nir_foreach_function_impl (impl, s) {
++      nir_metadata_require(impl, nir_metadata_loop_analysis,
++                           s->options->force_indirect_unrolling,
++                           (int)s->options->force_indirect_unrolling_sampler);
++      uint32_t shader_instrs = ir3_nir_count_real_instrs(impl);
++      bool impl_progress = ir3_nir_cap_loops_in_list(&impl->body, shader_instrs);
++      nir_progress(impl_progress, impl, nir_metadata_all);
++      progress |= impl_progress;
++   }
++   return progress;
++}
++
+ bool
+ ir3_optimize_loop(struct ir3_compiler *compiler,
+                   struct ir3_optimize_options *options, nir_shader *s)
+diff --git a/src/freedreno/ir3/ir3_nir.h b/src/freedreno/ir3/ir3_nir.h
+index 95817d5..2e3925b 100644
+--- a/src/freedreno/ir3/ir3_nir.h
++++ b/src/freedreno/ir3/ir3_nir.h
+@@ -67,6 +67,7 @@ bool ir3_nir_opt_triops_bitwise(nir_shader *nir);
+ struct ir3_optimize_options {
+    nir_opt_uub_options opt_uub_options;
+ };
++bool ir3_nir_cap_icache_loop_unroll(nir_shader *s);
+ bool ir3_optimize_loop(struct ir3_compiler *compiler,
+                        struct ir3_optimize_options *options, nir_shader *s);
+ void ir3_nir_lower_io_vars_to_temporaries(nir_shader *s);
+diff --git a/src/freedreno/ir3/ir3_sched.c b/src/freedreno/ir3/ir3_sched.c
+index 1fb88bf..bbc4d7f 100644
+--- a/src/freedreno/ir3/ir3_sched.c
++++ b/src/freedreno/ir3/ir3_sched.c
+@@ -71,6 +71,14 @@
+  * these into src modifiers..
+  */
+ 
++static _Thread_local int ir3_sched_tight_sy_cap = 0;
++
++void
++ir3_sched_set_tight_sy_cap(int cap)
++{
++   ir3_sched_tight_sy_cap = cap > 0 ? cap : 0;
++}
++
+ struct ir3_sched_ctx {
+    struct ir3_compiler *compiler;
+    struct ir3_block *block; /* the current block */
+@@ -350,6 +358,8 @@ schedule(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
+        * before scheduling something that would sync.
+        */
+       ctx->sy_delay = soft_sy_delay(instr, ctx->block->shader);
++      if (ir3_sched_tight_sy_cap > 0 && ctx->sy_delay > ir3_sched_tight_sy_cap)
++         ctx->sy_delay = ir3_sched_tight_sy_cap;
+       assert(ctx->remaining_tex > 0);
+       ctx->remaining_tex--;
+       n->sy_index = ctx->sy_index++;
